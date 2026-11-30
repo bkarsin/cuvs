@@ -302,12 +302,14 @@ private:
       }
     }, leaves_);
 
+    // (hopefully bottlenecked by kernel computation rather than pinned buffer slot availability or CPU gather)
     // Pipeline: 
-    // 1. call a subset of segmented top-k calls
-    // 2. emit pairs
-    // 3. group into runs
-    // 4. copy to pinner buffer slot
-    // 5. then launch CPU gather job
+    // 1. Local Ball Carve
+    //    a. call a subset of segmented top-k calls
+    //    b. emit pairs
+    //    c. group into runs
+    // 2. Reserve a pinned buffer slot and copy to it
+    // 3. Launch CPU gather job that waits on the copy
 
     auto pinned_buffer_slot = pinned_buffer_.get_slot();
 
