@@ -93,12 +93,24 @@ void build_graph(raft::resources const& res,
   // Temporary
   // **************************************************************************************************** //
   constexpr std::size_t kNumTestJobs = 10;
+  rmm::device_uvector<id_t> placeholder_leaders(0, stream);
+  auto placeholder_leaders_view =
+    raft::make_device_vector_view<id_t>(placeholder_leaders.data(), 0);
+  const round_config placeholder_config{
+    .fanout = 1, .split_above = 0, .target_size = 1, .max_leaders = 1};
   for (std::size_t job = 0; job < kNumTestJobs; ++job) {
-    gpu_queue.push_job(std::make_unique<single_stage_ball_carve>(job_synchronizer,
-                                                          device_buffer,
-                                                          host_buffer,
-                                                          pinned_host_buffer,
-                                                          cpu_queue));
+    gpu_queue.push_job(std::make_unique<single_stage_ball_carve>(
+      std::make_unique<runs>(stream),
+      placeholder_leaders_view,
+      placeholder_config,
+      scoring_view,
+      norms_view,
+      params,
+      job_synchronizer,
+      device_buffer,
+      host_buffer,
+      pinned_host_buffer,
+      cpu_queue));
   }
   job_synchronizer.synchronize();
 

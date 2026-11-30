@@ -288,9 +288,9 @@ private:
       },
       [&](std::shared_ptr<cpu_runs>& leaves) {
         device_leaves->members = reinterpret_cast<id_t*>(
-          gpu_buffer_slot.reserve(leaves->members.size() * sizeof(id_t), alignof(id_t)));
+          gpu_buffer_slot.allocate(leaves->members.size() * sizeof(id_t), alignof(id_t)));
         device_leaves->offsets = reinterpret_cast<int64_t*>(
-          gpu_buffer_slot.reserve(leaves->offsets.size() * sizeof(int64_t), alignof(int64_t)));
+          gpu_buffer_slot.allocate(leaves->offsets.size() * sizeof(int64_t), alignof(int64_t)));
         raft::update_device(device_leaves->members,
                             leaves->members.data(),
                             leaves->members.size(),
@@ -302,14 +302,11 @@ private:
       }
     }, leaves_);
 
-    // (hopefully bottlenecked by kernel computation rather than pinned buffer slot availability or CPU gather)
-    // Pipeline: 
-    // 1. Local Ball Carve
-    //    a. call a subset of segmented top-k calls
-    //    b. emit pairs
-    //    c. group into runs
-    // 2. Reserve a pinned buffer slot and copy to it
-    // 3. Launch CPU gather job that waits on the copy
+    // Call segmented top-k
+    // Emit pairs
+    // Group into runs
+    // Reserve a pinned buffer slot and copy to it
+    // Launch a CPU gather job that waits on the copy
 
     auto pinned_buffer_slot = pinned_buffer_.get_slot();
 

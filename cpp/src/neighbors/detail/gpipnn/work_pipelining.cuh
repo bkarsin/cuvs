@@ -58,10 +58,29 @@ public:
 
   [[nodiscard]] virtual auto data() noexcept -> void* = 0;
   [[nodiscard]] virtual auto size() const noexcept -> std::size_t = 0;
+  [[nodiscard]] virtual auto to_string() const noexcept -> const char* = 0;
+
+  [[nodiscard]] auto allocate(std::size_t reservation_size, std::size_t alignment) -> void*
+  {
+    const auto aligned_offset = (unallocated_offset_ + alignment - 1) & ~(alignment - 1);
+    const auto buffer_size    = size();
+    RAFT_EXPECTS(aligned_offset <= buffer_size &&
+                   reservation_size <= buffer_size - aligned_offset,
+                 "gpipnn: %s buffer slot is too small",
+                 to_string());
+    auto* result = static_cast<std::byte*>(data()) + aligned_offset;
+    unallocated_offset_ = aligned_offset + reservation_size;
+    return result;
+  }
+
+  void reset_allocations() noexcept { unallocated_offset_ = 0; }
 
 protected:
   buffer_slot() = default;
   buffer_slot(buffer_slot&&) noexcept = default;
+
+private:
+  std::size_t unallocated_offset_{0};
 };
 
 // A buffer slot or call to get_slot outliving the cpu buffer is undefined behavior
@@ -76,7 +95,8 @@ public:
     auto operator=(const cpu_buffer_slot&) -> cpu_buffer_slot& = delete;
 
     cpu_buffer_slot(cpu_buffer_slot&& other) noexcept
-      : cpu_buffer_(other.cpu_buffer_),
+      : buffer_slot{std::move(other)},
+        cpu_buffer_(other.cpu_buffer_),
         data_(std::move(other.data_)),
         size_(other.size_),
         leased_(std::exchange(other.leased_, false))
@@ -103,6 +123,11 @@ public:
     [[nodiscard]] auto size() const noexcept -> std::size_t override
     {
       return size_;
+    }
+
+    [[nodiscard]] auto to_string() const noexcept -> const char* override
+    {
+      return Pinned ? "pinned CPU" : "pageable CPU";
     }
 
   private:
@@ -158,6 +183,7 @@ public:
     std::lock_guard<std::mutex> lock(buffer_mtx_);
     auto slot = std::move(available_slots_.back());
     available_slots_.pop_back();
+    slot.reset_allocations();
     slot.leased_ = true;
     return slot;
   }
@@ -472,9 +498,9 @@ public:
     gpu_buffer_slot(const gpu_buffer_slot&) = delete;
     auto operator=(const gpu_buffer_slot&) -> gpu_buffer_slot& = delete;
     gpu_buffer_slot(gpu_buffer_slot&& other) noexcept
-      : data_{std::move(other.data_)},
-        event_{std::move(other.event_)},
-        unallocated_offset_{other.unallocated_offset_}
+      : buffer_slot{std::move(other)},
+        data_{std::move(other.data_)},
+        event_{std::move(other.event_)}
     {
     }
     auto operator=(gpu_buffer_slot&&) noexcept -> gpu_buffer_slot& = delete;
@@ -483,16 +509,7 @@ public:
 
     [[nodiscard]] auto data() noexcept -> void* override { return data_.data(); }
     [[nodiscard]] auto size() const noexcept -> std::size_t override { return data_.size(); }
-
-    [[nodiscard]] auto reserve(std::size_t size, std::size_t alignment) -> void*
-    {
-      const auto aligned_offset = (unallocated_offset_ + alignment - 1) & ~(alignment - 1);
-      RAFT_EXPECTS(aligned_offset <= data_.size() && size <= data_.size() - aligned_offset,
-                   "gpipnn: GPU buffer slot is too small");
-      auto* result = static_cast<std::byte*>(data_.data()) + aligned_offset;
-      unallocated_offset_ = aligned_offset + size;
-      return result;
-    }
+    [[nodiscard]] auto to_string() const noexcept -> const char* override { return "GPU"; }
 
     void event_record(cuda::stream_ref stream)
     {
@@ -508,7 +525,6 @@ public:
 
     rmm::device_buffer data_;
     cuda_event event_;
-    std::size_t unallocated_offset_{0};
   };
 
   gpu_buffer(const std::ptrdiff_t num_slots,
@@ -534,7 +550,7 @@ public:
     auto& slot = slots_[curr_slot_];
     RAFT_CUDA_TRY(
       cudaEventSynchronize(slot.event_.value()));  // synchronizes allocation on first call, and the preceding jobs on following calls
-    slot.unallocated_offset_ = 0;
+    slot.reset_allocations();
     curr_slot_ = (curr_slot_ + 1) % slots_.size();
     return slot;
   }
