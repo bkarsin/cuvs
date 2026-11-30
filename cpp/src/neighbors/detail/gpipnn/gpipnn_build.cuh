@@ -30,6 +30,7 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <pthread.h>
 
@@ -107,6 +108,7 @@ protected:
 };
 
 // A buffer slot or call to get_slot outliving the cpu buffer is undefined behavior
+template <bool Pinned>
 class cpu_buffer {
 public:
   class cpu_buffer_slot final : public buffer_slot {
@@ -119,6 +121,7 @@ public:
     cpu_buffer_slot(cpu_buffer_slot&& other) noexcept
       : cpu_buffer_(other.cpu_buffer_),
         data_(std::move(other.data_)),
+        size_(other.size_),
         leased_(std::exchange(other.leased_, false))
     {
     }
@@ -137,28 +140,55 @@ public:
 
     [[nodiscard]] auto data() noexcept -> void* override
     {
-      return data_.data();
+      return data_.get();
     }
 
     [[nodiscard]] auto size() const noexcept -> std::size_t override
     {
-      return data_.size();
+      return size_;
     }
 
   private:
+    struct data_deleter {
+      rmm::mr::pinned_host_memory_resource* memory_resource;
+      std::size_t size;
+
+      void operator()(uint8_t* data) const noexcept
+      {
+        if constexpr (Pinned) {
+          memory_resource->deallocate_sync(data, size);
+        } else {
+          delete[] data;
+        }
+      }
+    };
+
     explicit cpu_buffer_slot(cpu_buffer* buffer, std::size_t buffer_size)
-      : cpu_buffer_(buffer), data_(buffer_size)
+      : cpu_buffer_(buffer),
+        data_{nullptr,
+              data_deleter{
+                .memory_resource = Pinned ? &buffer->pinned_memory_resource_ : nullptr,
+                .size            = buffer_size}},
+        size_(buffer_size)
     {
+      if constexpr (Pinned) {
+        data_.reset(static_cast<uint8_t*>(
+          buffer->pinned_memory_resource_.allocate_sync(buffer_size)));
+      } else {
+        data_.reset(new uint8_t[buffer_size]);
+      }
     }
 
     cpu_buffer* const cpu_buffer_;
-    std::vector<uint8_t> data_;
+    std::unique_ptr<uint8_t[], data_deleter> data_;
+    const std::size_t size_;
     bool leased_{false};
   };
 
   explicit cpu_buffer(const std::ptrdiff_t num_slots, const std::size_t buffer_size)
     : num_available_slots_{validate_num_slots(num_slots)}
   {
+    RAFT_EXPECTS(buffer_size > 0, "cpu_buffer slot size must be at least one byte");
     available_slots_.reserve(static_cast<std::size_t>(num_slots));
     for (std::ptrdiff_t slot = 0; slot < num_slots; ++slot) {
       available_slots_.push_back(cpu_buffer_slot{this, buffer_size});
@@ -184,11 +214,14 @@ private:
     return num_slots;
   }
 
+  rmm::mr::pinned_host_memory_resource pinned_memory_resource_;
   std::vector<cpu_buffer_slot> available_slots_;
   std::counting_semaphore<> num_available_slots_; // threads wait till a slot is available
   std::mutex buffer_mtx_; // mutex to assign distinct slots to requesting threads
-
 };
+
+using pageable_buffer = cpu_buffer<false>;
+using pinned_buffer   = cpu_buffer<true>;
 
 template <typename... Args>
 class compute_job;
@@ -544,13 +577,20 @@ private:
 class gpipnn_dev_manager {
 public:
   gpipnn_dev_manager(raft::resources const& res, gpu_work_queue& gpu_work_queue)
-    : worker_context_{
-        .res              = res,
-        .gpu_work_queue   = gpu_work_queue}
+    : res_{res}, gpu_work_queue_{gpu_work_queue}
   {
+    try {
+      RAFT_CUDA_TRY(cudaStreamCreateWithFlags(&h2d_stream_handle_, cudaStreamNonBlocking));
+      RAFT_CUDA_TRY(cudaStreamCreateWithFlags(&d2h_stream_handle_, cudaStreamNonBlocking));
+      h2d_stream_ = cuda::stream_ref{h2d_stream_handle_};
+      d2h_stream_ = cuda::stream_ref{d2h_stream_handle_};
+    } catch (...) {
+      destroy_streams();
+      throw;
+    }
+
     const int result =
-      pthread_create(
-        &gpu_worker_, nullptr, &gpipnn_dev_manager::worker_start_routine, &worker_context_);
+      pthread_create(&gpu_worker_, nullptr, &gpipnn_dev_manager::worker_start_routine, this);
     if (result != 0) {
       std::cerr << "pthread_create failed for gpipnn_dev_manager with error " << result
                 << std::endl;
@@ -565,101 +605,92 @@ public:
 
   ~gpipnn_dev_manager() noexcept
   {
-    worker_context_.gpu_work_queue.close();
+    gpu_work_queue_.close();
 
     const int result = pthread_join(gpu_worker_, nullptr);
     if (result != 0) {
       std::cerr << "Failed to join gpipnn_dev_manager thread with error " << result << std::endl;
       std::terminate();
     }
+
+    destroy_streams();
   }
 
 private:
-  struct worker_context {
-    raft::resources const& res;
-    gpu_work_queue& gpu_work_queue;
-  };
-
   class gpu_worker {
   public:
-    explicit gpu_worker(raft::resources const& res)
+    gpu_worker(gpu_work_queue& gpu_work_queue,
+               cuda::stream_ref h2d_stream,
+               cuda::stream_ref d2h_stream)
+      : gpu_work_queue_{gpu_work_queue},
+        h2d_stream_{h2d_stream},
+        d2h_stream_{d2h_stream}
     {
-      try {
-        RAFT_CUDA_TRY(cudaStreamCreateWithFlags(&h2d_stream_handle_, cudaStreamNonBlocking));
-        RAFT_CUDA_TRY(cudaStreamCreateWithFlags(&d2h_stream_handle_, cudaStreamNonBlocking));
-        h2d_stream_ = cuda::stream_ref{h2d_stream_handle_};
-        d2h_stream_ = cuda::stream_ref{d2h_stream_handle_};
-      } catch (...) {
-        destroy_streams();
-        throw;
-      }
     }
 
-    gpu_worker(const gpu_worker&) = delete;
-    auto operator=(const gpu_worker&) -> gpu_worker& = delete;
-    gpu_worker(gpu_worker&&) = delete;
-    auto operator=(gpu_worker&&) -> gpu_worker& = delete;
-
-    ~gpu_worker() noexcept { destroy_streams(); }
-
-    void run_worker(const worker_context& context)
+    void run_worker(raft::resources const& res)
     {
       constexpr std::string_view kLogPrefix = "GPU Worker: ";
       while (true) {
-        auto job = context.gpu_work_queue.pop_job();
+        auto job = gpu_work_queue_.pop_job();
         if (job == nullptr) {
           log_message(kLogPrefix, "Exiting after queue close");
           return;
         }
-        job->execute(context.res, h2d_stream_, d2h_stream_, kLogPrefix);
+        job->execute(res, h2d_stream_, d2h_stream_, kLogPrefix);
       }
     }
 
   private:
-    void destroy_streams() noexcept
-    {
-      if (d2h_stream_handle_ != nullptr) {
-        RAFT_CUDA_TRY_NO_THROW(cudaStreamDestroy(d2h_stream_handle_));
-        d2h_stream_handle_ = nullptr;
-      }
-      if (h2d_stream_handle_ != nullptr) {
-        RAFT_CUDA_TRY_NO_THROW(cudaStreamDestroy(h2d_stream_handle_));
-        h2d_stream_handle_ = nullptr;
-      }
-      h2d_stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
-      d2h_stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
-    }
-
-    cudaStream_t h2d_stream_handle_{nullptr};
-    cudaStream_t d2h_stream_handle_{nullptr};
-    cuda::stream_ref h2d_stream_{cudaStream_t{nullptr}};
-    cuda::stream_ref d2h_stream_{cudaStream_t{nullptr}};
+    gpu_work_queue& gpu_work_queue_;
+    cuda::stream_ref h2d_stream_;
+    cuda::stream_ref d2h_stream_;
   };
+
+  void destroy_streams() noexcept
+  {
+    h2d_stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
+    d2h_stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
+    if (d2h_stream_handle_ != nullptr) {
+      RAFT_CUDA_TRY_NO_THROW(cudaStreamDestroy(d2h_stream_handle_));
+      d2h_stream_handle_ = nullptr;
+    }
+    if (h2d_stream_handle_ != nullptr) {
+      RAFT_CUDA_TRY_NO_THROW(cudaStreamDestroy(h2d_stream_handle_));
+      h2d_stream_handle_ = nullptr;
+    }
+  }
 
   static auto worker_start_routine(void* argument) noexcept -> void*
   {
-    auto& context = *static_cast<worker_context*>(argument);
+    auto& manager = *static_cast<gpipnn_dev_manager*>(argument);
     try {
-      gpu_worker worker{context.res};
-      worker.run_worker(context);
+      gpu_worker worker{
+        manager.gpu_work_queue_, manager.h2d_stream_, manager.d2h_stream_};
+      worker.run_worker(manager.res_);
     } catch (const std::exception& error) {
-      std::cerr << "GPU worker initialization failed: " << error.what() << std::endl;
+      std::cerr << "GPU worker exiting after exception: " << error.what() << std::endl;
       std::terminate();
     } catch (...) {
-      std::cerr << "GPU worker initialization failed with an unknown exception" << std::endl;
+      std::cerr << "GPU worker exiting after unknown exception" << std::endl;
       std::terminate();
     }
     return nullptr;
   }
 
-  worker_context worker_context_;
+  raft::resources const& res_;
+  gpu_work_queue& gpu_work_queue_;
+  cudaStream_t h2d_stream_handle_{nullptr};
+  cudaStream_t d2h_stream_handle_{nullptr};
+  cuda::stream_ref h2d_stream_{cudaStream_t{nullptr}};
+  cuda::stream_ref d2h_stream_{cudaStream_t{nullptr}};
   pthread_t gpu_worker_{};
 };
 
 class hash_prune_merge_cpu_job : public cpu_job {
   public:
     hash_prune_merge_cpu_job(cuda_event event,
-                             cpu_buffer::cpu_buffer_slot buffer_slot,
+                             pageable_buffer::cpu_buffer_slot buffer_slot,
                              compute_job_synchronizer& synchronizer)
       : cpu_job{synchronizer},
         event_{std::move(event)},
@@ -675,7 +706,7 @@ class hash_prune_merge_cpu_job : public cpu_job {
   
   private:
     cuda_event event_;
-    cpu_buffer::cpu_buffer_slot buffer_slot_;
+    pageable_buffer::cpu_buffer_slot buffer_slot_;
   };
 
 class test_cpu_job final : public cpu_job {
@@ -683,12 +714,14 @@ public:
   test_cpu_job(compute_job_synchronizer& synchronizer,
                std::size_t job_id,
                std::size_t dependency_id,
-               cpu_buffer::cpu_buffer_slot buffer_slot,
+               pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
+               pinned_buffer::cpu_buffer_slot pinned_buffer_slot,
                cuda_event dependency_event)
     : cpu_job{synchronizer},
       job_id_{job_id},
       dependency_id_{dependency_id},
-      buffer_slot_{std::move(buffer_slot)},
+      pageable_buffer_slot_{std::move(pageable_buffer_slot)},
+      pinned_buffer_slot_{std::move(pinned_buffer_slot)},
       dependency_event_{std::move(dependency_event)}
   {
   }
@@ -702,13 +735,16 @@ private:
                 job_id_,
                 " after dependency ",
                 dependency_id_,
-                " with buffer ",
-                buffer_slot_.data());
+                " with pageable buffer ",
+                pageable_buffer_slot_.data(),
+                " and pinned buffer ",
+                pinned_buffer_slot_.data());
   }
 
   std::size_t job_id_;
   std::size_t dependency_id_;
-  cpu_buffer::cpu_buffer_slot buffer_slot_;
+  pageable_buffer::cpu_buffer_slot pageable_buffer_slot_;
+  pinned_buffer::cpu_buffer_slot pinned_buffer_slot_;
   cuda_event dependency_event_;
 };
 
@@ -717,13 +753,15 @@ public:
   test_gpu_job(compute_job_synchronizer& synchronizer,
                std::size_t job_id,
                gpu_buffer& gpu_buffer,
-               cpu_buffer& cpu_buffer,
+               pageable_buffer& pageable_buffer,
+               pinned_buffer& pinned_buffer,
                cpu_work_queue& cpu_work_queue)
     : gpu_job{synchronizer},
       synchronizer_{synchronizer},
       job_id_{job_id},
       gpu_buffer_{gpu_buffer},
-      cpu_buffer_{cpu_buffer},
+      pageable_buffer_{pageable_buffer},
+      pinned_buffer_{pinned_buffer},
       cpu_work_queue_{cpu_work_queue}
   {
   }
@@ -734,15 +772,19 @@ private:
                     cuda::stream_ref d2h_copy_stream,
                     std::string_view log_prefix) override
   {
-    auto cpu_buffer_slot = cpu_buffer_.get_slot();
+    auto cpu_buffer_slot = pageable_buffer_.get_slot();
+    auto pinned_buffer_slot = pinned_buffer_.get_slot();
     auto& gpu_buffer_slot = gpu_buffer_.get_slot();
+
     log_message(log_prefix,
                 "Executing test GPU job ",
                 job_id_,
                 " with GPU buffer ",
                 gpu_buffer_slot.data(),
                 " and CPU buffer ",
-                cpu_buffer_slot.data());
+                cpu_buffer_slot.data(),
+                " and pinned buffer ",
+                pinned_buffer_slot.data());
     cuda_event completion_event;
     RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
     gpu_buffer_slot.event_record(d2h_copy_stream);
@@ -750,13 +792,15 @@ private:
                                                            job_id_ + 1,
                                                            job_id_,
                                                            std::move(cpu_buffer_slot),
+                                                           std::move(pinned_buffer_slot),
                                                            std::move(completion_event)));
   }
 
   compute_job_synchronizer& synchronizer_;
   std::size_t job_id_;
   gpu_buffer& gpu_buffer_;
-  cpu_buffer& cpu_buffer_;
+  pageable_buffer& pageable_buffer_;
+  pinned_buffer& pinned_buffer_;
   cpu_work_queue& cpu_work_queue_;
 };
 
@@ -996,13 +1040,16 @@ public:
 
     constexpr std::ptrdiff_t kNumWorkers = 5;
     constexpr std::ptrdiff_t kNumCPUBufferSlots = 5; // will be calculated
-    constexpr std::ptrdiff_t kNumGPUBufferSlots = 3; // will be calculated
+    constexpr std::ptrdiff_t kNumPinnedBufferSlots = 5; // will be calculated
+    constexpr std::ptrdiff_t kNumGPUBufferSlots = 3; // supports pipeline parallelism between h2d, kernel, d2h for single worker
     constexpr std::size_t kCPUBufferSize = std::size_t{1} << 20; // will be calculate
+    constexpr std::size_t kPinnedBufferSize = std::size_t{1} << 10; // will be calculate
     constexpr std::size_t kGPUBufferSize = std::size_t{1} << 10; // will be calculate
 
     // define buffers first so they are destroyed last
     auto gpu_alloc_stream =raft::resource::get_cuda_stream(res);
-    cpu_buffer host_buffer{kNumCPUBufferSlots, kCPUBufferSize};
+    pageable_buffer host_buffer{kNumCPUBufferSlots, kCPUBufferSize};
+    pinned_buffer pinned_host_buffer{kNumPinnedBufferSlots, kPinnedBufferSize};
     gpu_buffer device_buffer{kNumGPUBufferSlots, kGPUBufferSize, gpu_alloc_stream};
 
     // job.synchronize() must be called after the last job is added to the queues
@@ -1044,6 +1091,7 @@ public:
                                                             gpu_job_id,
                                                             device_buffer,
                                                             host_buffer,
+                                                            pinned_host_buffer,
                                                             cpu_work_queue));
     }
     job_synchronizer.synchronize();
