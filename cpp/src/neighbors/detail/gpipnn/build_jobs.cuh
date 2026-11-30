@@ -31,8 +31,15 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
+
+// used for std::visit with std::variant in single stage ball carve (can take cpu or gpu leaves)
+template<typename ... Ts>                                                 
+struct overload : Ts ... { 
+    using Ts::operator() ...;
+};
 
 class test_cpu_job final : public cpu_job {
 public:
@@ -237,12 +244,26 @@ private:
 
 class single_stage_ball_carve final : public gpu_job {
 public:
-  single_stage_ball_carve(compute_job_synchronizer& synchronizer,
+  template <typename Runs>
+    requires(std::is_same_v<Runs, cpu_runs> || std::is_same_v<Runs, runs>)
+  single_stage_ball_carve(std::unique_ptr<Runs> leaves,
+    raft::device_vector_view<id_t> leaders,
+    round_config config,
+    raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+    raft::device_vector_view<const float, int64_t> norms,
+    const index_params& params,
+    compute_job_synchronizer& synchronizer,
     gpu_buffer& gpu_buffer,
     pageable_buffer& pageable_buffer,
     pinned_buffer& pinned_buffer,
     cpu_work_queue& cpu_work_queue) 
     : gpu_job{synchronizer},
+      leaves_{std::move(leaves)},
+      leaders_{leaders},
+      config_{config},
+      dataset_{dataset},
+      norms_{norms},
+      params_{params},
       gpu_buffer_{gpu_buffer},
       pageable_buffer_{pageable_buffer},
       pinned_buffer_{pinned_buffer},
@@ -250,45 +271,64 @@ public:
     {
     }
 
-  // single_stage_ball_carve(cpu_runs& leaves,
-  //   compute_job_synchronizer& synchronizer,
-  //   gpu_buffer& gpu_buffer,
-  //   pageable_buffer& pageable_buffer,
-  //   pinned_buffer& pinned_buffer,
-  //   cpu_work_queue& cpu_work_queue) 
-  //   : single_stage_ball_carve(copy_to_gpu(cpu_runs), synchronizer, gpu_buffer, pageable_buffer, pinned_buffer, cpu_work_queue)
-  //   {
-  //   }
-
 private:
   void execute_impl(raft::resources const& compute_res,
                     cuda::stream_ref h2d_copy_stream,
                     cuda::stream_ref d2h_copy_stream,
                     std::string_view log_prefix) override
   {
-    auto cpu_buffer_slot    = pageable_buffer_.get_slot();
-    auto pinned_buffer_slot = pinned_buffer_.get_slot();
     auto& gpu_buffer_slot   = gpu_buffer_.get_slot();
+
+    // If leaves are on CPU, copy them to the GPU  
+    auto device_leaves = std::make_shared<gpu_runs>();
+    std::visit(overload{
+      [&](std::shared_ptr<runs>& leaves) {
+        device_leaves->members = leaves->members.data();
+        device_leaves->offsets = leaves->offsets.data();
+      },
+      [&](std::shared_ptr<cpu_runs>& leaves) {
+        device_leaves->members = reinterpret_cast<id_t*>(
+          gpu_buffer_slot.reserve(leaves->members.size() * sizeof(id_t), alignof(id_t)));
+        device_leaves->offsets = reinterpret_cast<int64_t*>(
+          gpu_buffer_slot.reserve(leaves->offsets.size() * sizeof(int64_t), alignof(int64_t)));
+        raft::update_device(device_leaves->members,
+                            leaves->members.data(),
+                            leaves->members.size(),
+                            h2d_copy_stream);
+        raft::update_device(device_leaves->offsets,
+                            leaves->offsets.data(),
+                            leaves->offsets.size(),
+                            h2d_copy_stream);
+      }
+    }, leaves_);
+
+    // Pipeline: 
+    // 1. call a subset of segmented top-k calls
+    // 2. emit pairs
+    // 3. group into runs
+    // 4. copy to pinner buffer slot
+    // 5. then launch CPU gather job
+
+    auto pinned_buffer_slot = pinned_buffer_.get_slot();
 
     log_message(log_prefix,
                 "Executing single_stage_ball_carve job ",
                 id_,
                 " with GPU buffer ",
                 gpu_buffer_slot.data(),
-                " and CPU buffer ",
-                cpu_buffer_slot.data(),
                 " and pinned buffer ",
                 pinned_buffer_slot.data());
     cuda_event completion_event;
     RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
     gpu_buffer_slot.event_record(d2h_copy_stream);
-    cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
-      id_,
-      std::move(cpu_buffer_slot),
-      std::move(pinned_buffer_slot),
-      std::move(completion_event)));
 }
   
+  std::variant<std::shared_ptr<cpu_runs>, std::shared_ptr<runs>> leaves_;
+  raft::device_vector_view<id_t> leaders_;
+  round_config config_;
+  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;
+  raft::device_vector_view<const float, int64_t> norms_;
+  const index_params& params_;
   gpu_buffer& gpu_buffer_;
   pageable_buffer& pageable_buffer_;
   pinned_buffer& pinned_buffer_;

@@ -472,7 +472,9 @@ public:
     gpu_buffer_slot(const gpu_buffer_slot&) = delete;
     auto operator=(const gpu_buffer_slot&) -> gpu_buffer_slot& = delete;
     gpu_buffer_slot(gpu_buffer_slot&& other) noexcept
-      : data_{std::move(other.data_)}, event_{std::move(other.event_)}
+      : data_{std::move(other.data_)},
+        event_{std::move(other.event_)},
+        unallocated_offset_{other.unallocated_offset_}
     {
     }
     auto operator=(gpu_buffer_slot&&) noexcept -> gpu_buffer_slot& = delete;
@@ -481,6 +483,16 @@ public:
 
     [[nodiscard]] auto data() noexcept -> void* override { return data_.data(); }
     [[nodiscard]] auto size() const noexcept -> std::size_t override { return data_.size(); }
+
+    [[nodiscard]] auto reserve(std::size_t size, std::size_t alignment) -> void*
+    {
+      const auto aligned_offset = (unallocated_offset_ + alignment - 1) & ~(alignment - 1);
+      RAFT_EXPECTS(aligned_offset <= data_.size() && size <= data_.size() - aligned_offset,
+                   "gpipnn: GPU buffer slot is too small");
+      auto* result = static_cast<std::byte*>(data_.data()) + aligned_offset;
+      unallocated_offset_ = aligned_offset + size;
+      return result;
+    }
 
     void event_record(cuda::stream_ref stream)
     {
@@ -496,6 +508,7 @@ public:
 
     rmm::device_buffer data_;
     cuda_event event_;
+    std::size_t unallocated_offset_{0};
   };
 
   gpu_buffer(const std::ptrdiff_t num_slots,
@@ -521,6 +534,7 @@ public:
     auto& slot = slots_[curr_slot_];
     RAFT_CUDA_TRY(
       cudaEventSynchronize(slot.event_.value()));  // synchronizes allocation on first call, and the preceding jobs on following calls
+    slot.unallocated_offset_ = 0;
     curr_slot_ = (curr_slot_ + 1) % slots_.size();
     return slot;
   }

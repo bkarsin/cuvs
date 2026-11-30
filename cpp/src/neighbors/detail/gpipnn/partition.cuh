@@ -72,6 +72,17 @@ struct runs {
   [[nodiscard]] auto total() const -> int64_t { return h_offsets.empty() ? 0 : h_offsets.back(); }
 };
 
+struct gpu_runs {
+  id_t* members{nullptr};
+  int64_t* offsets{nullptr};
+};
+
+struct cpu_runs {
+  std::vector<id_t> members;
+  std::vector<int64_t> offsets;
+};
+
+
 /** Statistics gathered while carving, surfaced for diagnostics and for tests to assert on. */
 struct carve_stats {
   int64_t rounds_run     = 0;
@@ -445,7 +456,8 @@ inline void assign_then_sort_round(
 }
 
 /** Slices runs still above `max_size` into fixed-size chunks. */
-inline void chop_oversized(raft::resources const& res, runs& r, int64_t max_size, int64_t& chopped)
+inline void chop_oversized(
+  raft::resources const& res, runs& r, int64_t max_size, int64_t& chopped)
 {
   std::vector<int64_t> fixed;
   std::vector<int64_t> bucket;
