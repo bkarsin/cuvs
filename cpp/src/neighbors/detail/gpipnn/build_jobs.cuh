@@ -37,13 +37,11 @@ namespace cuvs::neighbors::experimental::gpipnn::detail {
 class test_cpu_job final : public cpu_job {
 public:
   test_cpu_job(compute_job_synchronizer& synchronizer,
-               std::size_t job_id,
                std::size_t dependency_id,
                pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
                pinned_buffer::cpu_buffer_slot pinned_buffer_slot,
                cuda_event dependency_event)
     : cpu_job{synchronizer},
-      job_id_{job_id},
       dependency_id_{dependency_id},
       pageable_buffer_slot_{std::move(pageable_buffer_slot)},
       pinned_buffer_slot_{std::move(pinned_buffer_slot)},
@@ -57,7 +55,7 @@ private:
     RAFT_CUDA_TRY(cudaEventSynchronize(dependency_event_.value()));
     log_message(log_prefix,
                 "Executing test CPU job ",
-                job_id_,
+                id_,
                 " after dependency ",
                 dependency_id_,
                 " with pageable buffer ",
@@ -66,7 +64,6 @@ private:
                 pinned_buffer_slot_.data());
   }
 
-  std::size_t job_id_;
   std::size_t dependency_id_;
   pageable_buffer::cpu_buffer_slot pageable_buffer_slot_;
   pinned_buffer::cpu_buffer_slot pinned_buffer_slot_;
@@ -76,14 +73,11 @@ private:
 class test_gpu_job final : public gpu_job {
 public:
   test_gpu_job(compute_job_synchronizer& synchronizer,
-               std::size_t job_id,
                gpu_buffer& gpu_buffer,
                pageable_buffer& pageable_buffer,
                pinned_buffer& pinned_buffer,
                cpu_work_queue& cpu_work_queue)
     : gpu_job{synchronizer},
-      synchronizer_{synchronizer},
-      job_id_{job_id},
       gpu_buffer_{gpu_buffer},
       pageable_buffer_{pageable_buffer},
       pinned_buffer_{pinned_buffer},
@@ -103,7 +97,7 @@ private:
 
     log_message(log_prefix,
                 "Executing test GPU job ",
-                job_id_,
+                id_,
                 " with GPU buffer ",
                 gpu_buffer_slot.data(),
                 " and CPU buffer ",
@@ -114,15 +108,12 @@ private:
     RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
     gpu_buffer_slot.event_record(d2h_copy_stream);
     cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
-                                                           job_id_ + 1,
-                                                           job_id_,
+                                                           id_,
                                                            std::move(cpu_buffer_slot),
                                                            std::move(pinned_buffer_slot),
                                                            std::move(completion_event)));
   }
 
-  compute_job_synchronizer& synchronizer_;
-  std::size_t job_id_;
   gpu_buffer& gpu_buffer_;
   pageable_buffer& pageable_buffer_;
   pinned_buffer& pinned_buffer_;
@@ -242,6 +233,66 @@ private:
   rmm::device_uvector<half>& half_storage_;
   rmm::device_uvector<float>& norms_;
   const half*& scoring_data_;
+};
+
+class single_stage_ball_carve final : public gpu_job {
+public:
+  single_stage_ball_carve(compute_job_synchronizer& synchronizer,
+    gpu_buffer& gpu_buffer,
+    pageable_buffer& pageable_buffer,
+    pinned_buffer& pinned_buffer,
+    cpu_work_queue& cpu_work_queue) 
+    : gpu_job{synchronizer},
+      gpu_buffer_{gpu_buffer},
+      pageable_buffer_{pageable_buffer},
+      pinned_buffer_{pinned_buffer},
+      cpu_work_queue_{cpu_work_queue}
+    {
+    }
+
+  // single_stage_ball_carve(cpu_runs& leaves,
+  //   compute_job_synchronizer& synchronizer,
+  //   gpu_buffer& gpu_buffer,
+  //   pageable_buffer& pageable_buffer,
+  //   pinned_buffer& pinned_buffer,
+  //   cpu_work_queue& cpu_work_queue) 
+  //   : single_stage_ball_carve(copy_to_gpu(cpu_runs), synchronizer, gpu_buffer, pageable_buffer, pinned_buffer, cpu_work_queue)
+  //   {
+  //   }
+
+private:
+  void execute_impl(raft::resources const& compute_res,
+                    cuda::stream_ref h2d_copy_stream,
+                    cuda::stream_ref d2h_copy_stream,
+                    std::string_view log_prefix) override
+  {
+    auto cpu_buffer_slot    = pageable_buffer_.get_slot();
+    auto pinned_buffer_slot = pinned_buffer_.get_slot();
+    auto& gpu_buffer_slot   = gpu_buffer_.get_slot();
+
+    log_message(log_prefix,
+                "Executing single_stage_ball_carve job ",
+                id_,
+                " with GPU buffer ",
+                gpu_buffer_slot.data(),
+                " and CPU buffer ",
+                cpu_buffer_slot.data(),
+                " and pinned buffer ",
+                pinned_buffer_slot.data());
+    cuda_event completion_event;
+    RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
+    gpu_buffer_slot.event_record(d2h_copy_stream);
+    cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
+      id_,
+      std::move(cpu_buffer_slot),
+      std::move(pinned_buffer_slot),
+      std::move(completion_event)));
+}
+  
+  gpu_buffer& gpu_buffer_;
+  pageable_buffer& pageable_buffer_;
+  pinned_buffer& pinned_buffer_;
+  cpu_work_queue& cpu_work_queue_;
 };
 
 template <typename ScoringViewT, typename NormsViewT>

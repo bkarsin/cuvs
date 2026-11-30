@@ -561,20 +561,20 @@ inline auto ball_carve(raft::resources const& res,
     switch (round) {
       case 0:  // A global leader sample, carving the dataset into the top-level buckets.
         return round_config{
-          static_cast<int64_t>(params.fanout_level0),
-          /* split_above */ max_leaf,
-          /* target_size */ std::max<int64_t>(1, n_rows * params.fanout_level0 / n_leaders),
-          /* max_leaders */ n_leaders};
+          .fanout=static_cast<int64_t>(params.fanout_level0),
+          /* split_above */ .split_above=max_leaf,
+          /* target_size */ .target_size=std::max<int64_t>(1, n_rows * params.fanout_level0 / n_leaders),
+          /* max_leaders */ .max_leaders=n_leaders};
       case 1:  // Bucket-local sub-leaders, sized to land the resulting leaves near `target`.
-        return round_config{static_cast<int64_t>(params.fanout_level1),
-                            /* split_above */ target,
-                            /* target_size */ target,
-                            /* max_leaders */ params.max_leaders};
+        return round_config{.fanout=static_cast<int64_t>(params.fanout_level1),
+                            /* split_above */ .split_above=target,
+                            /* target_size */ .target_size=target,
+                            /* max_leaders */ .max_leaders=params.max_leaders};
       default:  // Size-driven subdivision. Fanout 1, so it only subdivides and adds no overlap.
-        return round_config{/* fanout */ 1,
-                            /* split_above */ max_leaf,
-                            /* target_size */ target,
-                            /* max_leaders */ params.max_leaders};
+        return round_config{/* fanout */ .fanout=1,
+                            /* split_above */ .split_above=max_leaf,
+                            /* target_size */ .target_size=target,
+                            /* max_leaders */ .max_leaders=params.max_leaders};
     }
   };
 

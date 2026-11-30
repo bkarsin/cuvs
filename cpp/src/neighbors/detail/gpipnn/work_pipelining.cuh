@@ -253,7 +253,6 @@ protected:
 
   virtual void execute_impl(Args... args) = 0;
 
-private:
   compute_job_synchronizer& synchronizer_;
   const std::size_t id_;
 };

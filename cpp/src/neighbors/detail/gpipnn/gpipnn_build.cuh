@@ -69,16 +69,16 @@ void build_graph(raft::resources const& res,
 
   // job.synchronize() must be called after the last job is added to the queues
   compute_job_synchronizer job_synchronizer; // used in construction of jobs
-  cpu_work_queue cpu_work_queue; // Jobs are NOT executed in serial order (multiple cpu workers)
-  gpu_work_queue gpu_work_queue; // Jobs are exectuded in serial order (one gpu worker)
+  cpu_work_queue cpu_queue; // Jobs are NOT executed in serial order (multiple cpu workers)
+  gpu_work_queue gpu_queue; // Jobs are exectuded in serial order (one gpu worker)
 
-  gpipnn_host_manager host_manager{kNumWorkers, cpu_work_queue};
-  gpipnn_dev_manager dev_manager{res, gpu_work_queue};
+  gpipnn_host_manager host_manager{kNumWorkers, cpu_queue};
+  gpipnn_dev_manager dev_manager{res, gpu_queue};
 
   // **************************************************************************************************** //
   // Initial setup: cast half storage and calculate norms
   // **************************************************************************************************** //
-  gpu_work_queue.push_job(std::make_unique<gpipnn_setup_gpu_job<DataT>>(
+  gpu_queue.push_job(std::make_unique<gpipnn_setup_gpu_job<DataT>>(
     job_synchronizer, params, dataset, graph, half_storage, norms, scoring_data));
 
   job_synchronizer.synchronize();
@@ -94,14 +94,11 @@ void build_graph(raft::resources const& res,
   // **************************************************************************************************** //
   constexpr std::size_t kNumTestJobs = 10;
   for (std::size_t job = 0; job < kNumTestJobs; ++job) {
-    const auto gpu_job_id = job * 2;
-
-    gpu_work_queue.push_job(std::make_unique<test_gpu_job>(job_synchronizer,
-                                                          gpu_job_id,
+    gpu_queue.push_job(std::make_unique<single_stage_ball_carve>(job_synchronizer,
                                                           device_buffer,
                                                           host_buffer,
                                                           pinned_host_buffer,
-                                                          cpu_work_queue));
+                                                          cpu_queue));
   }
   job_synchronizer.synchronize();
 
@@ -110,7 +107,7 @@ void build_graph(raft::resources const& res,
   // **************************************************************************************************** //
   auto acc = make_accumulator(res, n_rows, params.max_candidates);
   runs leaves{stream};
-  gpu_work_queue.push_job(
+  gpu_queue.push_job(
     std::make_unique<ball_carve_hash_prune_gpu_job<decltype(scoring_view), decltype(norms_view)>>(
       job_synchronizer, params, scoring_view, norms_view, acc, leaves));
   job_synchronizer.synchronize();
