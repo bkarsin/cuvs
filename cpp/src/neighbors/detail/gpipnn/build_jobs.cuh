@@ -308,6 +308,7 @@ private:
     // Reserve a pinned buffer slot and copy to it
     // Launch a CPU gather job that waits on the copy
 
+    auto pageable_buffer_slot = pageable_buffer_.get_slot();
     auto pinned_buffer_slot = pinned_buffer_.get_slot();
 
     log_message(log_prefix,
@@ -315,11 +316,18 @@ private:
                 id_,
                 " with GPU buffer ",
                 gpu_buffer_slot.data(),
+                " and pageable buffer ",
+                pageable_buffer_slot.data(),
                 " and pinned buffer ",
                 pinned_buffer_slot.data());
     cuda_event completion_event;
     RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
     gpu_buffer_slot.event_record(d2h_copy_stream);
+    cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
+                                                           id_,
+                                                           std::move(pageable_buffer_slot),
+                                                           std::move(pinned_buffer_slot),
+                                                           std::move(completion_event)));
 }
   
   std::variant<std::shared_ptr<cpu_runs>, std::shared_ptr<runs>> leaves_;
