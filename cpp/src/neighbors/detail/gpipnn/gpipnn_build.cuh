@@ -10,7 +10,7 @@
 #include "direct_edge_prune.cuh"
 #include "hash_prune.cuh"
 #include "partition.cuh"
-#include "work_pipelining.cuh"
+#include "out_of_core/worker_managers.cuh"
 
 #include <cuvs/neighbors/gpipnn.hpp>
 
@@ -61,19 +61,17 @@ void build_graph(raft::resources const& res,
   constexpr std::size_t kPinnedBufferSize = std::size_t{1} << 10; // will be calculate
   constexpr std::size_t kGPUBufferSize = std::size_t{1} << 10; // will be calculate
 
-  // define buffers first so they are destroyed last
   auto gpu_alloc_stream =raft::resource::get_cuda_stream(res);
   pageable_buffer host_buffer{kNumCPUBufferSlots, kCPUBufferSize};
   pinned_buffer pinned_host_buffer{kNumPinnedBufferSlots, kPinnedBufferSize};
   gpu_buffer device_buffer{kNumGPUBufferSlots, kGPUBufferSize, gpu_alloc_stream};
 
   // job.synchronize() must be called after the last job is added to the queues
-  compute_job_synchronizer job_synchronizer; // used in construction of jobs
-  cpu_work_queue cpu_queue; // Jobs are NOT executed in serial order (multiple cpu workers)
-  gpu_work_queue gpu_queue; // Jobs are exectuded in serial order (one gpu worker)
-
-  gpipnn_host_manager host_manager{kNumWorkers, cpu_queue};
-  gpipnn_dev_manager dev_manager{res, gpu_queue};
+  compute_job_synchronizer job_synchronizer;
+  gpipnn_host_manager host_manager{kNumWorkers};
+  gpipnn_dev_manager dev_manager{res};
+  auto& cpu_queue = host_manager.get_work_queue();
+  auto& gpu_queue = dev_manager.get_work_queue();
 
   // **************************************************************************************************** //
   // Initial setup: cast half storage and calculate norms
@@ -140,6 +138,7 @@ void build_graph(raft::resources const& res,
     params,
     graph,
     static_cast<int64_t>(prune_order.size()) == n_rows ? prune_order.data() : nullptr);
+
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

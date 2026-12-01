@@ -10,7 +10,7 @@
 #include "fused_leaf_topk.cuh"
 #include "hash_prune.cuh"
 #include "leaf.cuh"
-#include "work_pipelining.cuh"
+#include "out_of_core/worker_managers.cuh"
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/logger.hpp>
@@ -39,92 +39,6 @@ namespace cuvs::neighbors::experimental::gpipnn::detail {
 template<typename ... Ts>                                                 
 struct overload : Ts ... { 
     using Ts::operator() ...;
-};
-
-class test_cpu_job final : public cpu_job {
-public:
-  test_cpu_job(compute_job_synchronizer& synchronizer,
-               std::size_t dependency_id,
-               pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
-               pinned_buffer::cpu_buffer_slot pinned_buffer_slot,
-               cuda_event dependency_event)
-    : cpu_job{synchronizer},
-      dependency_id_{dependency_id},
-      pageable_buffer_slot_{std::move(pageable_buffer_slot)},
-      pinned_buffer_slot_{std::move(pinned_buffer_slot)},
-      dependency_event_{std::move(dependency_event)}
-  {
-  }
-
-private:
-  void execute_impl(std::string_view log_prefix) override
-  {
-    RAFT_CUDA_TRY(cudaEventSynchronize(dependency_event_.value()));
-    log_message(log_prefix,
-                "Executing test CPU job ",
-                id_,
-                " after dependency ",
-                dependency_id_,
-                " with pageable buffer ",
-                pageable_buffer_slot_.data(),
-                " and pinned buffer ",
-                pinned_buffer_slot_.data());
-  }
-
-  std::size_t dependency_id_;
-  pageable_buffer::cpu_buffer_slot pageable_buffer_slot_;
-  pinned_buffer::cpu_buffer_slot pinned_buffer_slot_;
-  cuda_event dependency_event_;
-};
-
-class test_gpu_job final : public gpu_job {
-public:
-  test_gpu_job(compute_job_synchronizer& synchronizer,
-               gpu_buffer& gpu_buffer,
-               pageable_buffer& pageable_buffer,
-               pinned_buffer& pinned_buffer,
-               cpu_work_queue& cpu_work_queue)
-    : gpu_job{synchronizer},
-      gpu_buffer_{gpu_buffer},
-      pageable_buffer_{pageable_buffer},
-      pinned_buffer_{pinned_buffer},
-      cpu_work_queue_{cpu_work_queue}
-  {
-  }
-
-private:
-  void execute_impl(raft::resources const& compute_res,
-                    cuda::stream_ref h2d_copy_stream,
-                    cuda::stream_ref d2h_copy_stream,
-                    std::string_view log_prefix) override
-  {
-    auto cpu_buffer_slot    = pageable_buffer_.get_slot();
-    auto pinned_buffer_slot = pinned_buffer_.get_slot();
-    auto& gpu_buffer_slot   = gpu_buffer_.get_slot();
-
-    log_message(log_prefix,
-                "Executing test GPU job ",
-                id_,
-                " with GPU buffer ",
-                gpu_buffer_slot.data(),
-                " and CPU buffer ",
-                cpu_buffer_slot.data(),
-                " and pinned buffer ",
-                pinned_buffer_slot.data());
-    cuda_event completion_event;
-    RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
-    gpu_buffer_slot.event_record(d2h_copy_stream);
-    cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
-                                                           id_,
-                                                           std::move(cpu_buffer_slot),
-                                                           std::move(pinned_buffer_slot),
-                                                           std::move(completion_event)));
-  }
-
-  gpu_buffer& gpu_buffer_;
-  pageable_buffer& pageable_buffer_;
-  pinned_buffer& pinned_buffer_;
-  cpu_work_queue& cpu_work_queue_;
 };
 
 template <typename DataT>
@@ -256,7 +170,7 @@ public:
     gpu_buffer& gpu_buffer,
     pageable_buffer& pageable_buffer,
     pinned_buffer& pinned_buffer,
-    cpu_work_queue& cpu_work_queue) 
+    cpu_work_queue& cpu_work_queue)
     : gpu_job{synchronizer},
       leaves_{std::move(leaves)},
       leaders_{leaders},
@@ -277,10 +191,11 @@ private:
                     cuda::stream_ref d2h_copy_stream,
                     std::string_view log_prefix) override
   {
-    auto& gpu_buffer_slot   = gpu_buffer_.get_slot();
+    auto& gpu_buffer_slot   = gpu_buffer_.get_slot(h2d_copy_stream);
 
     // If leaves are on CPU, copy them to the GPU  
     auto device_leaves = std::make_shared<gpu_runs>();
+    cuda_event h2d_copy_event;
     std::visit(overload{
       [&](std::shared_ptr<runs>& leaves) {
         device_leaves->members = leaves->members.data();
@@ -301,6 +216,8 @@ private:
                             h2d_copy_stream);
       }
     }, leaves_);
+    RAFT_CUDA_TRY(cudaEventRecord(h2d_copy_event.value(), h2d_copy_stream.get()));
+    RAFT_CUDA_TRY(cudaStreamWaitEvent(d2h_copy_stream.get(), h2d_copy_event.value(), cudaEventWaitDefault));
 
     // Call segmented top-k
     // Emit pairs
