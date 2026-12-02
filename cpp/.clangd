@@ -32,6 +32,8 @@ Diagnostics:
 
 # Tweak the clangd parse settings for all files
 CompileFlags:
+  # CMake writes the compilation database below this config directory.
+  CompilationDatabase: build
   Add:
     # report all errors
     - "-ferror-limit=0"
