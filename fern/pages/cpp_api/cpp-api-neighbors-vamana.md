@@ -32,6 +32,15 @@ struct codebook_params {
 | `pq_encoding_table` | `std::vector<T>` |  |
 | `rotation_matrix` | `std::vector<T>` |  |
 
+<a id="graph-build-params-t"></a>
+### graph_build_params_t
+
+Algorithm used to build the Vamana graph: `std::monostate` selects Vamana insertion, `graph_build_params::gpipnn_params` selects GPiPNN.
+
+```cpp
+using graph_build_params_t = std::variant<std::monostate, graph_build_params::gpipnn_params>;
+```
+
 <a id="neighbors-vamana-index-params"></a>
 ### neighbors::vamana::index_params
 
@@ -48,6 +57,7 @@ struct index_params : cuvs::neighbors::index_params {
   uint32_t queue_size;
   uint32_t reverse_batchsize;
   std::optional<codebook_params<float>> codebooks;
+  graph_build_params_t graph_build_params;
 };
 ```
 
@@ -64,6 +74,7 @@ struct index_params : cuvs::neighbors::index_params {
 | `queue_size` | `uint32_t` | Size of candidate queue structure - should be (2^x)-1 |
 | `reverse_batchsize` | `uint32_t` | Max batchsize of reverse edge processing (reduces memory footprint) |
 | `codebooks` | [`std::optional<codebook_params<float>>`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-codebook-params) | Codebooks and related parameters |
+| `graph_build_params` | [`graph_build_params_t`](/api-reference/cpp-api-neighbors-vamana#graph-build-params-t) | Algorithm used to build the graph.<br />Defaults to Vamana insertion. |
 
 ## Vamana index type
 
@@ -253,6 +264,33 @@ IdxT medoid_id);
 
 `void`
 
+**Additional overload:** `neighbors::vamana::index::index`
+
+Construct an index from dataset and vamana graph, taking ownership of the device graph.
+
+```cpp
+template <typename data_accessor>
+index(raft::resources const& res,
+cuvs::distance::DistanceType metric,
+raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, data_accessor> dataset,
+raft::device_matrix<IdxT, int64_t, raft::row_major>&& vamana_graph,
+IdxT medoid_id);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `dataset` |  | `raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, data_accessor>` |  |
+| `vamana_graph` |  | `raft::device_matrix<IdxT, int64_t, raft::row_major>&&` |  |
+| `medoid_id` |  | `IdxT` |  |
+
+**Returns**
+
+`void`
+
 <a id="neighbors-vamana-index-update-graph"></a>
 ### neighbors::vamana::index::update_graph
 
@@ -271,6 +309,26 @@ Since the new graph is a device array, we store a reference to that, and it is t
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `new_graph` |  | `raft::device_matrix_view<const IdxT, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::vamana::index::update_graph`
+
+Replace the graph by taking ownership of an existing device matrix.
+
+```cpp
+void update_graph(raft::resources const&,
+raft::device_matrix<IdxT, int64_t, raft::row_major>&& new_graph);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `arg1` |  | `raft::resources const&` |  |
+| `new_graph` |  | `raft::device_matrix<IdxT, int64_t, raft::row_major>&&` |  |
 
 **Returns**
 

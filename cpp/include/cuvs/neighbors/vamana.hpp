@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/common.hpp>
+#include <cuvs/neighbors/gpipnn.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_device_accessor.hpp>
 #include <raft/core/host_mdspan.hpp>
@@ -19,10 +20,13 @@
 
 #include <cuvs/core/export.hpp>
 #include <optional>
+#include <variant>
 
 namespace CUVS_EXPORT cuvs {
 namespace neighbors {
 namespace vamana {
+// For re-exporting into vamana namespace
+namespace graph_build_params = cuvs::neighbors::graph_build_params;
 
 /**
  * @defgroup vamana_cpp_index_params Vamana index build parameters
@@ -42,6 +46,12 @@ struct codebook_params {
 };
 
 /**
+ * @brief Algorithm used to build the Vamana graph: `std::monostate` selects Vamana insertion,
+ * `graph_build_params::gpipnn_params` selects GPiPNN.
+ */
+using graph_build_params_t = std::variant<std::monostate, graph_build_params::gpipnn_params>;
+
+/**
  * @brief Parameters used to build DiskANN index
  *
  * `graph_degree`: Maximum degree of graph; corresponds to the R parameter of
@@ -53,6 +63,7 @@ struct codebook_params {
  * `max_fraction`: The maximum batch size is this fraction of the total dataset size. Larger
  * gives faster build but lower graph quality.
  * `alpha`: Used to determine how aggressive the pruning will be.
+ * `graph_build_params`: Algorithm used to build the graph. Defaults to Vamana insertion.
  */
 
 struct index_params : cuvs::neighbors::index_params {
@@ -78,6 +89,21 @@ struct index_params : cuvs::neighbors::index_params {
 
   /** Codebooks and related parameters */
   std::optional<codebook_params<float>> codebooks = std::nullopt;
+
+  /**
+   * Algorithm used to build the graph.
+   *
+   * `std::monostate` (the default) runs the Vamana insertion algorithm. Set it to
+   * `graph_build_params::gpipnn_params` to build the graph with GPiPNN instead; the resulting index
+   * is serialized in the same DiskANN format.
+   *
+   * With GPiPNN, the Vamana insertion parameters (`visited_size`, `vamana_iters`, `alpha`,
+   * `max_fraction`, `batch_base`, `queue_size`, `reverse_batchsize`) are ignored and
+   * `graph_degree` is not limited to 32, 64, 128 or 256. The dataset must be device-resident with
+   * an even dimension. GPiPNN needs compute capability 8.0 or newer; on older GPUs the build falls
+   * back to Vamana insertion.
+   */
+  graph_build_params_t graph_build_params;
 };
 
 /**
@@ -196,24 +222,33 @@ struct index : cuvs::neighbors::index {
   {
     RAFT_EXPECTS(dataset.extent(0) == vamana_graph.extent(0),
                  "Dataset and vamana_graph must have equal number of rows");
-
-    const bool on_device = raft::get_device_for_address(dataset.data_handle()) >= 0;
-    bool use_padded_view = false;
-    if (on_device) {
-      const int64_t row_stride =
-        dataset.stride(0) > 0 ? static_cast<int64_t>(dataset.stride(0)) : dataset.extent(1);
-      auto d_m = raft::make_device_matrix_view<const T, int64_t>(
-        dataset.data_handle(), dataset.extent(0), row_stride);
-      use_padded_view = cuvs::neighbors::matrix_row_width_matches_cagra_required(d_m);
-    }
-
-    if (use_padded_view) {
-      dataset_ = cuvs::neighbors::make_device_padded_dataset_view(res, dataset);
-    } else {
-      full_precision_storage_ = cuvs::neighbors::make_device_padded_dataset(res, dataset);
-      dataset_                = full_precision_storage_->view();
-    }
+    init_dataset(res, dataset);
     update_graph(res, vamana_graph);
+
+    raft::resource::sync_stream(res);
+  }
+
+  /** Construct an index from dataset and vamana graph, taking ownership of the device graph.
+   *
+   */
+  template <typename data_accessor>
+  index(raft::resources const& res,
+        cuvs::distance::DistanceType metric,
+        raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, data_accessor> dataset,
+        raft::device_matrix<IdxT, int64_t, raft::row_major>&& vamana_graph,
+        IdxT medoid_id)
+    : cuvs::neighbors::index(),
+      metric_(metric),
+      graph_(raft::make_device_matrix<IdxT, int64_t>(res, 0, 0)),
+      full_precision_storage_(),
+      dataset_{},
+      quantized_dataset_(raft::make_device_matrix<uint8_t, int64_t>(res, 0, 0)),
+      medoid_id_(medoid_id)
+  {
+    RAFT_EXPECTS(dataset.extent(0) == vamana_graph.extent(0),
+                 "Dataset and vamana_graph must have equal number of rows");
+    init_dataset(res, dataset);
+    update_graph(res, std::move(vamana_graph));
 
     raft::resource::sync_stream(res);
   }
@@ -228,6 +263,16 @@ struct index : cuvs::neighbors::index {
                     raft::device_matrix_view<const IdxT, int64_t, raft::row_major> new_graph)
   {
     graph_view_ = new_graph;
+  }
+
+  /**
+   * Replace the graph by taking ownership of an existing device matrix.
+   */
+  void update_graph(raft::resources const&,
+                    raft::device_matrix<IdxT, int64_t, raft::row_major>&& new_graph)
+  {
+    graph_      = std::move(new_graph);
+    graph_view_ = graph_.view();
   }
 
   /**
@@ -284,6 +329,29 @@ struct index : cuvs::neighbors::index {
   }
 
  private:
+  template <typename data_accessor>
+  void init_dataset(
+    raft::resources const& res,
+    raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, data_accessor> dataset)
+  {
+    const bool on_device = raft::get_device_for_address(dataset.data_handle()) >= 0;
+    bool use_padded_view = false;
+    if (on_device) {
+      const int64_t row_stride =
+        dataset.stride(0) > 0 ? static_cast<int64_t>(dataset.stride(0)) : dataset.extent(1);
+      auto d_m = raft::make_device_matrix_view<const T, int64_t>(
+        dataset.data_handle(), dataset.extent(0), row_stride);
+      use_padded_view = cuvs::neighbors::matrix_row_width_matches_cagra_required(d_m);
+    }
+
+    if (use_padded_view) {
+      dataset_ = cuvs::neighbors::make_device_padded_dataset_view(res, dataset);
+    } else {
+      full_precision_storage_ = cuvs::neighbors::make_device_padded_dataset(res, dataset);
+      dataset_                = full_precision_storage_->view();
+    }
+  }
+
   cuvs::distance::DistanceType metric_;
   raft::device_matrix<IdxT, int64_t, raft::row_major> graph_;
   raft::device_matrix_view<const IdxT, int64_t, raft::row_major> graph_view_;

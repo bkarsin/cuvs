@@ -588,6 +588,59 @@ void batched_insert_vamana(
   RAFT_CHECK_CUDA(stream.get());
 }
 
+/********************************************************************************************
+ * Build the graph with GPiPNN instead of Vamana insertion
+ * Pre - dataset contains the vector data in device memory
+ * Post - returns the fully populated GPiPNN graph in device memory
+ *******************************************************************************************/
+template <typename T>
+auto gpipnn_build_graph(raft::resources const& res,
+                        cuvs::neighbors::experimental::gpipnn::index_params gpipnn_params,
+                        raft::device_matrix_view<const T, int64_t, raft::row_major> dataset,
+                        uint32_t graph_degree,
+                        uint32_t* medoid_id) -> raft::device_matrix<uint32_t, int64_t>
+{
+  const auto n_rows = dataset.extent(0);
+
+  RAFT_LOG_INFO("Creating Vamana graph using GPiPNN");
+
+  if (gpipnn_params.graph_degree != graph_degree) {
+    RAFT_LOG_WARN(
+      "Graph degree (%u) for gpipnn needs to match vamana graph degree (%u), aligning gpipnn "
+      "graph_degree.",
+      gpipnn_params.graph_degree,
+      graph_degree);
+    gpipnn_params.graph_degree = graph_degree;
+  }
+  // 2 * graph_degree is the recommended reservoir, but it has to stay inside the capacity
+  // gpipnn can stage in shared memory, so a large degree gets the ceiling instead.
+  const uint32_t recommended_candidates =
+    std::min(2 * gpipnn_params.graph_degree, cuvs::neighbors::experimental::gpipnn::kMaxCandidates);
+  if (gpipnn_params.max_candidates < gpipnn_params.graph_degree) {
+    RAFT_LOG_WARN(
+      "max_candidates (%u) for gpipnn must be at least graph_degree (%u), raising it to %u.",
+      gpipnn_params.max_candidates,
+      gpipnn_params.graph_degree,
+      recommended_candidates);
+    gpipnn_params.max_candidates = recommended_candidates;
+  } else if (gpipnn_params.max_candidates < recommended_candidates) {
+    RAFT_LOG_WARN(
+      "max_candidates (%u) for gpipnn is below the recommended %u (2 * graph_degree), which "
+      "weakens edge pruning and may reduce recall.",
+      gpipnn_params.max_candidates,
+      recommended_candidates);
+  }
+  // L2SqrtExpanded orders neighbours identically to L2Expanded, which is what gpipnn supports.
+  gpipnn_params.metric = cuvs::distance::DistanceType::L2Expanded;
+
+  auto d_graph = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, graph_degree);
+  cuvs::neighbors::experimental::gpipnn::build_graph(res, gpipnn_params, dataset, d_graph.view());
+
+  // Same random entry point as Vamana insertion, see https://github.com/NVIDIA/cuvs/issues/355
+  *medoid_id = rand() % n_rows;
+  return d_graph;
+}
+
 template <typename T,
           typename IdxT = uint64_t,
           typename Accessor =
@@ -603,24 +656,56 @@ index<T, IdxT> build(
                  params.metric == cuvs::distance::DistanceType::L2SqrtExpanded,
                "Only L2Expanded and L2SqrtExpanded metrics are supported");
 
-  const int* deg_size = std::find(std::begin(DEGREE_SIZES), std::end(DEGREE_SIZES), graph_degree);
-  RAFT_EXPECTS(deg_size != std::end(DEGREE_SIZES), "Provided graph_degree not currently supported");
+  bool use_gpipnn =
+    std::holds_alternative<graph_build_params::gpipnn_params>(params.graph_build_params);
+  if (use_gpipnn && !cuvs::neighbors::experimental::gpipnn::is_supported()) {
+    RAFT_LOG_WARN(
+      "GPiPNN graph build needs a GPU of compute capability 8.0 (Ampere) or newer and a libcuvs "
+      "built for one; this combination provides neither. Falling back to Vamana insertion.");
+    use_gpipnn = false;
+  }
 
-  RAFT_EXPECTS(params.visited_size > graph_degree, "visited_size must be > graph_degree");
+  if (!use_gpipnn) {
+    const int* deg_size = std::find(std::begin(DEGREE_SIZES), std::end(DEGREE_SIZES), graph_degree);
+    RAFT_EXPECTS(deg_size != std::end(DEGREE_SIZES),
+                 "Provided graph_degree not currently supported");
 
-  RAFT_EXPECTS(params.vamana_iters >= 1.0,
-               "vamana_iters must be at least 1.0 to insert the entire input dataset");
+    RAFT_EXPECTS(params.visited_size > graph_degree, "visited_size must be > graph_degree");
+
+    RAFT_EXPECTS(params.vamana_iters >= 1.0,
+                 "vamana_iters must be at least 1.0 to insert the entire input dataset");
+  }
 
   int dim = dataset.extent(1);
 
-  RAFT_LOG_DEBUG("Creating empty graph structure");
-  auto vamana_graph = raft::make_host_matrix<IdxT, int64_t>(dataset.extent(0), graph_degree);
-
-  RAFT_LOG_DEBUG("Running Vamana batched insert algorithm");
-
   IdxT medoid_id;
-  batched_insert_vamana<T, float, IdxT, Accessor>(
-    res, params, dataset, vamana_graph.view(), &medoid_id, params.metric);
+  // Exactly one of these holds the graph: GPiPNN builds on device, Vamana insertion on host.
+  std::optional<raft::device_matrix<IdxT, int64_t>> gpipnn_graph;
+  std::optional<raft::host_matrix<IdxT, int64_t>> vamana_graph;
+  if (use_gpipnn) {
+    if constexpr (!Accessor::is_device_accessible) {
+      RAFT_FAIL(
+        "GPiPNN graph build requires a device-resident dataset, but this one is host-resident. "
+        "Copy it to device and pass a device_matrix_view, or build with Vamana insertion.");
+    } else if constexpr (!std::is_same_v<IdxT, uint32_t>) {
+      RAFT_FAIL("GPiPNN graph build only produces uint32_t graphs");
+    } else {
+      gpipnn_graph.emplace(gpipnn_build_graph<T>(
+        res,
+        std::get<graph_build_params::gpipnn_params>(params.graph_build_params),
+        raft::make_device_matrix_view<const T, int64_t>(
+          dataset.data_handle(), dataset.extent(0), dataset.extent(1)),
+        graph_degree,
+        &medoid_id));
+    }
+  } else {
+    RAFT_LOG_DEBUG("Creating empty graph structure");
+    vamana_graph.emplace(raft::make_host_matrix<IdxT, int64_t>(dataset.extent(0), graph_degree));
+
+    RAFT_LOG_DEBUG("Running Vamana batched insert algorithm");
+    batched_insert_vamana<T, float, IdxT, Accessor>(
+      res, params, dataset, vamana_graph->view(), &medoid_id, params.metric);
+  }
 
   std::optional<raft::device_matrix<uint8_t, int64_t, raft::row_major>> quantized_vectors;
   if (params.codebooks) {
@@ -737,8 +822,11 @@ index<T, IdxT> build(
   }
 
   try {
-    auto idx = index<T, IdxT>(
-      res, params.metric, dataset, raft::make_const_mdspan(vamana_graph.view()), medoid_id);
+    auto idx =
+      gpipnn_graph
+        ? index<T, IdxT>(res, params.metric, dataset, std::move(*gpipnn_graph), medoid_id)
+        : index<T, IdxT>(
+            res, params.metric, dataset, raft::make_const_mdspan(vamana_graph->view()), medoid_id);
     if (quantized_vectors)
       idx.update_quantized_dataset(res, raft::make_const_mdspan(quantized_vectors.value().view()));
     return idx;

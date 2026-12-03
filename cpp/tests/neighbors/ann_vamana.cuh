@@ -32,8 +32,10 @@
 
 #include <thrust/sequence.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -74,6 +76,29 @@ struct AnnVamanaInputs {
   int search_width;
   double min_recall;
 };
+
+template <typename DataT>
+inline void generate_vamana_data(raft::resources const& res,
+                                 raft::random::RngState& r,
+                                 DataT* data,
+                                 int64_t n_elements)
+{
+  if constexpr (std::is_same_v<DataT, float>) {
+    raft::random::normal(res, r, data, n_elements, DataT(0.1), DataT(2.0));
+  } else if constexpr (std::is_same_v<DataT, half>) {
+    // raft::random::normal requires std::is_floating_point (excludes half), so generate
+    // the data as fp32 using the same distribution as the float path and cast to fp16.
+    rmm::device_uvector<float> data_f32(n_elements, raft::resource::get_cuda_stream(res));
+    raft::random::normal(res, r, data_f32.data(), n_elements, 0.1f, 2.0f);
+    raft::linalg::map(
+      res,
+      raft::make_device_vector_view<half, int64_t>(data, n_elements),
+      cast_to_half_op{},
+      raft::make_device_vector_view<const float, int64_t>(data_f32.data(), n_elements));
+  } else {
+    raft::random::uniformInt(res, r, data, n_elements, DataT(1), DataT(20));
+  }
+}
 
 template <typename DataT, typename IdxT>
 inline void CheckGraph(vamana::index<DataT, IdxT>* index_,
@@ -259,35 +284,8 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
     search_queries.resize(((size_t)ps.n_queries) * ps.dim, stream_);
     raft::random::RngState r(1234ULL);
-    if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::normal(handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::normal(
-        handle_, r, search_queries.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
-    } else if constexpr (std::is_same_v<DataT, half>) {
-      // raft::random::normal requires std::is_floating_point (excludes half), so generate
-      // the data as fp32 using the same distribution as the float path and cast to fp16.
-      rmm::device_uvector<float> database_f32(ps.n_rows * ps.dim, stream_);
-      rmm::device_uvector<float> queries_f32(ps.n_queries * ps.dim, stream_);
-      raft::random::normal(handle_, r, database_f32.data(), ps.n_rows * ps.dim, 0.1f, 2.0f);
-      raft::random::normal(handle_, r, queries_f32.data(), ps.n_queries * ps.dim, 0.1f, 2.0f);
-      raft::linalg::map(
-        handle_,
-        raft::make_device_vector_view<half, int64_t>(database.data(), (int64_t)ps.n_rows * ps.dim),
-        cast_to_half_op{},
-        raft::make_device_vector_view<const float, int64_t>(database_f32.data(),
-                                                            (int64_t)ps.n_rows * ps.dim));
-      raft::linalg::map(handle_,
-                        raft::make_device_vector_view<half, int64_t>(
-                          search_queries.data(), (int64_t)ps.n_queries * ps.dim),
-                        cast_to_half_op{},
-                        raft::make_device_vector_view<const float, int64_t>(
-                          queries_f32.data(), (int64_t)ps.n_queries * ps.dim));
-    } else {
-      raft::random::uniformInt(
-        handle_, r, database.data(), ps.n_rows * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(
-        handle_, r, search_queries.data(), ps.n_queries * ps.dim, DataT(1), DataT(20));
-    }
+    generate_vamana_data<DataT>(handle_, r, database.data(), (int64_t)ps.n_rows * ps.dim);
+    generate_vamana_data<DataT>(handle_, r, search_queries.data(), (int64_t)ps.n_queries * ps.dim);
     raft::resource::sync_stream(handle_);
   }
 
@@ -388,5 +386,172 @@ inline std::vector<AnnVamanaInputs> generate_inputs()
 }
 
 const std::vector<AnnVamanaInputs> inputs = generate_inputs();
+
+struct AnnVamanaGpipnnInputs {
+  int n_rows;
+  int dim;
+  int graph_degree;
+};
+
+inline auto operator<<(std::ostream& os, const AnnVamanaGpipnnInputs& p) -> std::ostream&
+{
+  return os << "{n_rows=" << p.n_rows << ", dim=" << p.dim << ", graph_degree=" << p.graph_degree
+            << "}";
+}
+
+/** GPiPNN fills every slot, so each row must hold `graph_degree` distinct in-range non-self ids. */
+template <typename DataT, typename IdxT>
+inline auto CheckGpipnnGraph(raft::resources const& res,
+                             const vamana::index<DataT, IdxT>& index,
+                             const AnnVamanaGpipnnInputs& ps) -> std::vector<IdxT>
+{
+  EXPECT_EQ(index.graph().extent(0), ps.n_rows);
+  EXPECT_EQ(index.graph().extent(1), ps.graph_degree);
+  EXPECT_LT(index.medoid(), static_cast<IdxT>(ps.n_rows));
+
+  std::vector<IdxT> h_graph(index.graph().size());
+  raft::copy(h_graph.data(),
+             index.graph().data_handle(),
+             h_graph.size(),
+             raft::resource::get_cuda_stream(res));
+  raft::resource::sync_stream(res);
+
+  std::vector<IdxT> row(ps.graph_degree);
+  for (int64_t i = 0; i < ps.n_rows; i++) {
+    std::copy_n(h_graph.begin() + i * ps.graph_degree, ps.graph_degree, row.begin());
+    for (int64_t j = 0; j < ps.graph_degree; j++) {
+      EXPECT_LT(row[j], static_cast<IdxT>(ps.n_rows)) << "row " << i << " slot " << j;
+      EXPECT_NE(row[j], static_cast<IdxT>(i)) << "self loop at row " << i << " slot " << j;
+    }
+    std::sort(row.begin(), row.end());
+    EXPECT_TRUE(std::adjacent_find(row.begin(), row.end()) == row.end())
+      << "duplicate neighbor in row " << i;
+    if (::testing::Test::HasFailure()) { break; }
+  }
+  return h_graph;
+}
+
+/** Reads back the DiskANN graph file written by `vamana::serialize` and compares it to `graph`. */
+template <typename IdxT>
+inline void CheckSerializedGpipnnGraph(const std::string& filename,
+                                       const std::vector<IdxT>& graph,
+                                       const AnnVamanaGpipnnInputs& ps,
+                                       IdxT medoid)
+{
+  std::ifstream is(filename, std::ios::binary);
+  ASSERT_TRUE(is.good()) << "cannot open " << filename;
+
+  uint64_t index_size        = 0;
+  uint32_t max_degree        = 0;
+  uint32_t start             = 0;
+  uint64_t num_frozen_points = 0;
+  is.read(reinterpret_cast<char*>(&index_size), sizeof(index_size));
+  is.read(reinterpret_cast<char*>(&max_degree), sizeof(max_degree));
+  is.read(reinterpret_cast<char*>(&start), sizeof(start));
+  is.read(reinterpret_cast<char*>(&num_frozen_points), sizeof(num_frozen_points));
+
+  const uint64_t expected_size =
+    24 + static_cast<uint64_t>(ps.n_rows) * (ps.graph_degree + 1) * sizeof(uint32_t);
+  EXPECT_EQ(index_size, expected_size);
+  EXPECT_EQ(std::filesystem::file_size(filename), expected_size);
+  EXPECT_EQ(max_degree, static_cast<uint32_t>(ps.graph_degree));
+  EXPECT_EQ(start, static_cast<uint32_t>(medoid));
+  EXPECT_EQ(num_frozen_points, 0u);
+
+  std::vector<uint32_t> row(ps.graph_degree);
+  for (int64_t i = 0; i < ps.n_rows; i++) {
+    uint32_t n_neighbors = 0;
+    is.read(reinterpret_cast<char*>(&n_neighbors), sizeof(n_neighbors));
+    ASSERT_EQ(n_neighbors, static_cast<uint32_t>(ps.graph_degree)) << "row " << i;
+    is.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(uint32_t));
+    ASSERT_TRUE(is.good()) << "file truncated at row " << i;
+    ASSERT_TRUE(std::equal(row.begin(), row.end(), graph.begin() + i * ps.graph_degree))
+      << "serialized row " << i << " differs from the index graph";
+  }
+}
+
+template <typename DataT, typename IdxT>
+class AnnVamanaGpipnnTest : public ::testing::TestWithParam<AnnVamanaGpipnnInputs> {
+ public:
+  AnnVamanaGpipnnTest()
+    : stream_(raft::resource::get_cuda_stream(handle_)),
+      ps(::testing::TestWithParam<AnnVamanaGpipnnInputs>::GetParam()),
+      database(0, stream_)
+  {
+    const char* ci = std::getenv("CI");
+    if (ci && std::string(ci) == "true") {
+      const char* rapids_dataset_root_dir = std::getenv("RAPIDS_DATASET_ROOT_DIR");
+      EXPECT_TRUE(rapids_dataset_root_dir);
+      test_data_dir_ = std::string(rapids_dataset_root_dir);
+    } else {
+      test_data_dir_ = std::string(TEST_DATA_DIR);
+    }
+  }
+
+ protected:
+  void testBuildAndSerialize()
+  {
+    if (!cuvs::neighbors::experimental::gpipnn::is_supported()) { GTEST_SKIP(); }
+
+    vamana::index_params index_params;
+    index_params.graph_degree       = ps.graph_degree;
+    index_params.graph_build_params = graph_build_params::gpipnn_params{};
+    // use randomized codebooks to test the quantization path on a GPiPNN graph as well
+    if (ps.dim == 64 && std::is_same_v<DataT, float>)
+      index_params.codebooks = vamana::deserialize_codebooks(
+        test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/64_float", ps.dim);
+
+    auto database_view =
+      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.n_rows, ps.dim);
+    auto index = vamana::build(handle_, index_params, database_view);
+
+    const auto h_graph = CheckGpipnnGraph(handle_, index, ps);
+    if (HasFailure()) { return; }
+
+    tmp_index_file index_file;
+    const std::string data_file = index_file.filename + ".data";
+    vamana::serialize(handle_, index_file.filename, index);
+    CheckSerializedGpipnnGraph(index_file.filename, h_graph, ps, index.medoid());
+    EXPECT_EQ(std::filesystem::file_size(data_file),
+              2 * sizeof(int) + static_cast<size_t>(ps.n_rows) * ps.dim * sizeof(DataT));
+    std::filesystem::remove(data_file);
+
+    if (index_params.codebooks) {
+      const std::string prefix = index_file.filename + "_sector_aligned";
+      vamana::serialize(handle_, prefix, index, true, true);
+      for (const auto& suffix : {"_disk.index", ".data", "_pq_compressed.bin"}) {
+        EXPECT_GT(std::filesystem::file_size(prefix + suffix), 0u) << suffix;
+        std::filesystem::remove(prefix + suffix);
+      }
+    }
+  }
+
+  void SetUp() override
+  {
+    database.resize(static_cast<size_t>(ps.n_rows) * ps.dim, stream_);
+    raft::random::RngState r(1234ULL);
+    generate_vamana_data<DataT>(handle_, r, database.data(), (int64_t)ps.n_rows * ps.dim);
+    raft::resource::sync_stream(handle_);
+  }
+
+  void TearDown() override
+  {
+    raft::resource::sync_stream(handle_);
+    database.resize(0, stream_);
+  }
+
+ private:
+  raft::resources handle_;
+  cuda::stream_ref stream_;
+  AnnVamanaGpipnnInputs ps;
+  rmm::device_uvector<DataT> database;
+  std::string test_data_dir_;
+};
+
+// GPiPNN needs an even dimension and n_rows > graph_degree. 48 is outside the degrees Vamana
+// insertion supports, which the GPiPNN path does not restrict.
+const std::vector<AnnVamanaGpipnnInputs> gpipnn_inputs =
+  raft::util::itertools::product<AnnVamanaGpipnnInputs>(
+    {1000}, {8, 64, 128, 384, 1024}, {32, 48, 64, 128});
 
 }  // namespace cuvs::neighbors::vamana
