@@ -99,12 +99,14 @@ struct carve_stats {
  *
  * The sync is what lets the next call move a fresh vector into `h_offsets`: the copy reads
  * pageable host memory, so the old buffer has to survive until it completes. It costs one stream
- * sync per carve round against a round that is otherwise several GEMMs long.
+ * sync per carve round against a round that is otherwise several GEMMs long. Callers that keep
+ * the layout alive until the copy completes may disable the synchronization.
  */
 inline void set_layout(raft::resources const& res,
                        runs& r,
                        std::vector<int64_t>&& offsets,
-                       std::vector<int64_t>&& bucket)
+                       std::vector<int64_t>&& bucket,
+                       bool synchronize = true)
 {
   RAFT_EXPECTS(bucket.size() + 1 == offsets.size(),
                "gpipnn: %zu run offsets do not describe %zu buckets",
@@ -116,7 +118,7 @@ inline void set_layout(raft::resources const& res,
   r.offsets.resize(r.h_offsets.size(), stream);
   raft::update_device(
     r.offsets.data(), r.h_offsets.data(), static_cast<int64_t>(r.h_offsets.size()), stream);
-  raft::resource::sync_stream(res);
+  if (synchronize) { raft::resource::sync_stream(res); }
 }
 
 /**

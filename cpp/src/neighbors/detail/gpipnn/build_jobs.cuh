@@ -41,6 +41,55 @@ struct overload : Ts ... {
     using Ts::operator() ...;
 };
 
+class ball_carve_context {
+public:
+  ball_carve_context(cuda_event completion_event,
+                     std::variant<cpu_runs, runs> leaves)
+    : completion_event_{std::move(completion_event)},
+      leaves_{std::move(leaves)}
+  {
+  }
+
+  [[nodiscard]] auto get_completion_event() noexcept -> cuda_event& { return completion_event_; }
+
+private:
+  cuda_event completion_event_;
+  std::variant<cpu_runs, runs> leaves_;
+};
+
+class ball_carve_gather final : public cpu_job {
+public:
+  ball_carve_gather(
+    compute_job_synchronizer& synchronizer,
+    std::size_t dependency_id,
+    ball_carve_context context,
+    pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
+    pinned_buffer::cpu_buffer_slot pinned_buffer_slot)
+    : cpu_job{synchronizer},
+      dependency_id_{dependency_id},
+      context_{std::move(context)},
+      pageable_buffer_slot_{std::move(pageable_buffer_slot)},
+      pinned_buffer_slot_{std::move(pinned_buffer_slot)}
+  {
+  }
+
+private:
+  void execute_impl(std::string_view log_prefix) override
+  {
+    RAFT_CUDA_TRY(cudaEventSynchronize(context_.get_completion_event().value()));
+    log_message(log_prefix,
+                "Executing ball carve gather job ",
+                id_,
+                " after dependency ",
+                dependency_id_);
+  }
+
+  std::size_t dependency_id_;
+  ball_carve_context context_;
+  pageable_buffer::cpu_buffer_slot pageable_buffer_slot_;
+  pinned_buffer::cpu_buffer_slot pinned_buffer_slot_;
+};
+
 template <typename DataT>
 class gpipnn_setup_gpu_job final : public gpu_job {
 public:
@@ -160,7 +209,7 @@ class single_stage_ball_carve final : public gpu_job {
 public:
   template <typename Runs>
     requires(std::is_same_v<Runs, cpu_runs> || std::is_same_v<Runs, runs>)
-  single_stage_ball_carve(std::unique_ptr<Runs> leaves,
+  single_stage_ball_carve(Runs leaves,
     raft::device_vector_view<id_t> leaders,
     round_config config,
     raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
@@ -191,33 +240,39 @@ private:
                     cuda::stream_ref d2h_copy_stream,
                     std::string_view log_prefix) override
   {
-    auto& gpu_buffer_slot   = gpu_buffer_.get_slot(h2d_copy_stream);
+    auto gpu_alloc_stream = raft::resource::get_cuda_stream(compute_res);
 
     // If leaves are on CPU, copy them to the GPU  
-    auto device_leaves = std::make_shared<gpu_runs>();
-    cuda_event h2d_copy_event;
+    gpu_runs device_leaves;
+    auto& gpu_buffer_slot = gpu_buffer_.get_slot(h2d_copy_stream);
     std::visit(overload{
-      [&](std::shared_ptr<runs>& leaves) {
-        device_leaves->members = leaves->members.data();
-        device_leaves->offsets = leaves->offsets.data();
+      [&](runs& leaves) {
+        device_leaves.members = leaves.members.data();
+        device_leaves.offsets = leaves.offsets.data();
       },
-      [&](std::shared_ptr<cpu_runs>& leaves) {
-        device_leaves->members = reinterpret_cast<id_t*>(
-          gpu_buffer_slot.allocate(leaves->members.size() * sizeof(id_t), alignof(id_t)));
-        device_leaves->offsets = reinterpret_cast<int64_t*>(
-          gpu_buffer_slot.allocate(leaves->offsets.size() * sizeof(int64_t), alignof(int64_t)));
-        raft::update_device(device_leaves->members,
-                            leaves->members.data(),
-                            leaves->members.size(),
+      [&](cpu_runs& leaves) {
+        device_leaves.members = reinterpret_cast<id_t*>(
+          gpu_buffer_slot.allocate(leaves.members.size() * sizeof(id_t), alignof(id_t)));
+        device_leaves.offsets = reinterpret_cast<int64_t*>(
+          gpu_buffer_slot.allocate(leaves.offsets.size() * sizeof(int64_t), alignof(int64_t)));
+        raft::update_device(device_leaves.members,
+                            leaves.members.data(),
+                            leaves.members.size(),
                             h2d_copy_stream);
-        raft::update_device(device_leaves->offsets,
-                            leaves->offsets.data(),
-                            leaves->offsets.size(),
+        raft::update_device(device_leaves.offsets,
+                            leaves.offsets.data(),
+                            leaves.offsets.size(),
                             h2d_copy_stream);
+        cuda_event h2d_copy_event;
+        RAFT_CUDA_TRY(cudaEventRecord(h2d_copy_event.value(), h2d_copy_stream.get()));
+        RAFT_CUDA_TRY(cudaStreamWaitEvent(
+          d2h_copy_stream.get(), h2d_copy_event.value(), cudaEventWaitDefault));
       }
     }, leaves_);
-    RAFT_CUDA_TRY(cudaEventRecord(h2d_copy_event.value(), h2d_copy_stream.get()));
-    RAFT_CUDA_TRY(cudaStreamWaitEvent(d2h_copy_stream.get(), h2d_copy_event.value(), cudaEventWaitDefault));
+
+
+    // runs next(gpu_alloc_stream);
+    // assign_then_sort_round(compute_res, dataset_, norms_, device_leaves, config_, params_.seed, next);
 
     // Call segmented top-k
     // Emit pairs
@@ -228,26 +283,20 @@ private:
     auto pageable_buffer_slot = pageable_buffer_.get_slot();
     auto pinned_buffer_slot = pinned_buffer_.get_slot();
 
-    log_message(log_prefix,
-                "Executing single_stage_ball_carve job ",
-                id_,
-                " with GPU buffer ",
-                gpu_buffer_slot.data(),
-                " and pageable buffer ",
-                pageable_buffer_slot.data(),
-                " and pinned buffer ",
-                pinned_buffer_slot.data());
+    log_message(log_prefix, "Executing single_stage_ball_carve job ", id_);
     cuda_event completion_event;
     RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
     gpu_buffer_slot.event_record(d2h_copy_stream);
-    cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
-                                                           id_,
-                                                           std::move(pageable_buffer_slot),
-                                                           std::move(pinned_buffer_slot),
-                                                           std::move(completion_event)));
+    ball_carve_context context{std::move(completion_event), std::move(leaves_)};
+    cpu_work_queue_.push_job(std::make_unique<ball_carve_gather>(
+      synchronizer_,
+      id_,
+      std::move(context),
+      std::move(pageable_buffer_slot),
+      std::move(pinned_buffer_slot)));
 }
   
-  std::variant<std::shared_ptr<cpu_runs>, std::shared_ptr<runs>> leaves_;
+  std::variant<cpu_runs, runs> leaves_;
   raft::device_vector_view<id_t> leaders_;
   round_config config_;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;

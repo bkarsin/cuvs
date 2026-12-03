@@ -175,15 +175,17 @@ private:
   class gpu_worker {
   public:
     gpu_worker(gpu_work_queue& gpu_work_queue,
+               raft::resources const& res,
                cuda::stream_ref h2d_stream,
                cuda::stream_ref d2h_stream)
       : gpu_work_queue_{gpu_work_queue},
+        res_{res},
         h2d_stream_{h2d_stream},
         d2h_stream_{d2h_stream}
     {
     }
 
-    void run_worker(raft::resources const& res)
+    void run_worker()
     {
       constexpr std::string_view kLogPrefix = "GPU Worker: ";
       while (true) {
@@ -192,12 +194,13 @@ private:
           log_message(kLogPrefix, "Exiting after queue close");
           return;
         }
-        job->execute(res, h2d_stream_, d2h_stream_, kLogPrefix);
+        job->execute(res_, h2d_stream_, d2h_stream_, kLogPrefix);
       }
     }
 
   private:
     gpu_work_queue& gpu_work_queue_;
+    raft::resources const& res_;
     cuda::stream_ref h2d_stream_;
     cuda::stream_ref d2h_stream_;
   };
@@ -220,8 +223,9 @@ private:
   {
     auto& manager = *static_cast<gpipnn_dev_manager*>(argument);
     try {
-      gpu_worker worker{manager.gpu_work_queue_, manager.h2d_stream_, manager.d2h_stream_};
-      worker.run_worker(manager.res_);
+      gpu_worker worker{
+        manager.gpu_work_queue_, manager.res_, manager.h2d_stream_, manager.d2h_stream_};
+      worker.run_worker();
     } catch (const std::exception& error) {
       std::cerr << "GPU worker exiting after exception: " << error.what() << std::endl;
       std::terminate();

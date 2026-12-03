@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
@@ -48,9 +49,9 @@ void build_graph(raft::resources const& res,
   // Setup workers and work queues
   // **************************************************************************************************** //
   const auto build_start = std::chrono::steady_clock::now();
-  auto stream = raft::resource::get_cuda_stream(res).get();
-  rmm::device_uvector<half> half_storage(0, stream);
-  rmm::device_uvector<float> norms(0, stream);
+  auto gpu_alloc_stream = raft::resource::get_cuda_stream(res);
+  rmm::device_uvector<half> half_storage(0, gpu_alloc_stream);
+  rmm::device_uvector<float> norms(0, gpu_alloc_stream);
   const half* scoring_data = nullptr; // TODO(sdickman): get rid of raw pointer here
 
   constexpr std::ptrdiff_t kNumWorkers = 5;
@@ -61,7 +62,6 @@ void build_graph(raft::resources const& res,
   constexpr std::size_t kPinnedBufferSize = std::size_t{1} << 10; // will be calculate
   constexpr std::size_t kGPUBufferSize = std::size_t{1} << 10; // will be calculate
 
-  auto gpu_alloc_stream =raft::resource::get_cuda_stream(res);
   pageable_buffer host_buffer{kNumCPUBufferSlots, kCPUBufferSize};
   pinned_buffer pinned_host_buffer{kNumPinnedBufferSlots, kPinnedBufferSize};
   gpu_buffer device_buffer{kNumGPUBufferSlots, kGPUBufferSize, gpu_alloc_stream};
@@ -88,19 +88,51 @@ void build_graph(raft::resources const& res,
   auto norms_view = raft::make_device_vector_view<const float, int64_t>(norms.data(), n_rows);
 
   // **************************************************************************************************** //
-  // Temporary
+  // Single-Stage Ball Carve
   // **************************************************************************************************** //
-  constexpr std::size_t kNumTestJobs = 10;
-  rmm::device_uvector<id_t> placeholder_leaders(0, stream);
+  const int64_t init_chunks = 10;
+  const int64_t chunk_size  = n_rows / init_chunks;
+  const int64_t remainder   = n_rows % init_chunks;
+  std::vector<runs> initial_runs;
+  initial_runs.reserve(init_chunks);
+  int64_t begin = 0;
+  for (int64_t chunk_idx = 0; chunk_idx < init_chunks; ++chunk_idx) {
+    // Give the first chunk the remainder.
+    const int64_t size = chunk_size + (chunk_idx == 0 ? remainder : 0);
+    auto& chunk        = initial_runs.emplace_back(gpu_alloc_stream);
+    chunk.members.resize(size, gpu_alloc_stream);
+    raft::linalg::map_offset(
+      res,
+      raft::make_device_vector_view<id_t, int64_t>(chunk.members.data(), size),
+      [begin] __device__(int64_t offset) { return static_cast<id_t>(begin + offset); });
+    set_layout(
+      res, chunk, std::vector<int64_t>{0, size}, std::vector<int64_t>{chunk_idx}, false);
+    begin += size;
+  }
+
+  // Round 0's leader count: sized by rate, floored at the fanout and capped by `max_leaders`.
+  // The cap is what keeps the top level from widening, since round 0 scores every point against
+  // every leader and so costs `n_rows * n_leaders * dim`.
+  const int64_t n_leaders =
+    std::clamp<int64_t>(static_cast<int64_t>(params.leader_fraction * static_cast<float>(n_rows)),
+                        params.fanout_level0,
+                        std::min<int64_t>(params.max_leaders, n_rows));
+
+  // A global leader sample, carving the dataset into the top-level buckets.
+  round_config config{
+    .fanout=static_cast<int64_t>(params.fanout_level0),
+    /* split_above */ .split_above=params.max_leaf_size,
+    /* target_size */ .target_size=std::max<int64_t>(1, n_rows * params.fanout_level0 / n_leaders),
+    /* max_leaders */ .max_leaders=n_leaders};
+
+  rmm::device_uvector<id_t> placeholder_leaders(0, gpu_alloc_stream);
   auto placeholder_leaders_view =
     raft::make_device_vector_view<id_t>(placeholder_leaders.data(), 0);
-  const round_config placeholder_config{
-    .fanout = 1, .split_above = 0, .target_size = 1, .max_leaders = 1};
-  for (std::size_t job = 0; job < kNumTestJobs; ++job) {
+  for (auto& chunk : initial_runs) {
     gpu_queue.push_job(std::make_unique<single_stage_ball_carve>(
-      std::make_unique<runs>(stream),
+      std::move(chunk),
       placeholder_leaders_view,
-      placeholder_config,
+      config,
       scoring_view,
       norms_view,
       params,
@@ -116,15 +148,15 @@ void build_graph(raft::resources const& res,
   // Remaining work
   // **************************************************************************************************** //
   auto acc = make_accumulator(res, n_rows, params.max_candidates);
-  runs leaves{stream};
+  runs leaves{gpu_alloc_stream};
   gpu_queue.push_job(
     std::make_unique<ball_carve_hash_prune_gpu_job<decltype(scoring_view), decltype(norms_view)>>(
       job_synchronizer, params, scoring_view, norms_view, acc, leaves));
   job_synchronizer.synchronize();
 
   auto prune_order = build_prune_order(res, leaves, n_rows);
-  leaves.members.resize(0, stream);
-  leaves.members.shrink_to_fit(stream);
+  leaves.members.resize(0, gpu_alloc_stream);
+  leaves.members.shrink_to_fit(gpu_alloc_stream);
   raft::resource::sync_stream(res);
 
   const auto elapsed_seconds =

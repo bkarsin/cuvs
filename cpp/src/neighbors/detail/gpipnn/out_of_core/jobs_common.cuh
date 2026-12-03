@@ -45,14 +45,14 @@ public:
 private:
   void record_start()
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     ++num_outstanding_jobs_;
   }
 
   void record_end()
   {
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::scoped_lock lock(mutex_);
       RAFT_EXPECTS(num_outstanding_jobs_ > 0, "Compute job synchronizer count underflow");
       --num_outstanding_jobs_;
       if (num_outstanding_jobs_ != 0) { return; }
@@ -152,7 +152,7 @@ public:
   {
     RAFT_EXPECTS(job != nullptr, "Cannot push a null job");
     {
-      std::lock_guard<std::mutex> lock(work_queue_mtx_);
+      std::scoped_lock lock(work_queue_mtx_);
       RAFT_EXPECTS(!closed_, "Cannot push a job after the work queue is closed");
       work_queue_.push(std::move(job));
     }
@@ -162,7 +162,7 @@ public:
   void close()
   {
     {
-      std::lock_guard<std::mutex> lock(work_queue_mtx_);
+      std::scoped_lock lock(work_queue_mtx_);
       if (closed_) { return; }
       closed_ = true;
     }
@@ -202,11 +202,7 @@ private:
                 "Executing test CPU job ",
                 id_,
                 " after dependency ",
-                dependency_id_,
-                " with pageable buffer ",
-                pageable_buffer_slot_.data(),
-                " and pinned buffer ",
-                pinned_buffer_slot_.data());
+                dependency_id_);
   }
 
   std::size_t dependency_id_;
@@ -240,15 +236,7 @@ private:
     auto pinned_buffer_slot = pinned_buffer_.get_slot();
     auto& gpu_buffer_slot   = gpu_buffer_.get_slot(h2d_copy_stream);
 
-    log_message(log_prefix,
-                "Executing test GPU job ",
-                id_,
-                " with GPU buffer ",
-                gpu_buffer_slot.data(),
-                " and CPU buffer ",
-                cpu_buffer_slot.data(),
-                " and pinned buffer ",
-                pinned_buffer_slot.data());
+    log_message(log_prefix, "Executing test GPU job ", id_);
     cuda_event completion_event;
     RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
     gpu_buffer_slot.event_record(d2h_copy_stream);

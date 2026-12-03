@@ -33,7 +33,7 @@ inline std::mutex log_mutex;
 template <typename... Args>
 void log_message(std::string_view prefix, Args&&... args)
 {
-  std::lock_guard<std::mutex> lock(log_mutex);
+  std::scoped_lock lock(log_mutex);
   std::cout << std::dec << prefix;
   (std::cout << ... << std::forward<Args>(args));
   std::cout << std::endl;
@@ -103,7 +103,7 @@ public:
       if (!leased_) { return; }
       leased_ = false;
       {
-        std::lock_guard<std::mutex> lock(cpu_buffer_->buffer_mtx_);
+        std::scoped_lock lock(cpu_buffer_->buffer_mtx_);
         cpu_buffer_->available_slots_.push_back(std::move(*this));
       }
       cpu_buffer_->num_available_slots_.release();
@@ -166,7 +166,7 @@ public:
   [[nodiscard]] auto get_slot() -> cpu_buffer_slot
   {
     num_available_slots_.acquire();
-    std::lock_guard<std::mutex> lock(buffer_mtx_);
+    std::scoped_lock lock(buffer_mtx_);
     auto slot = std::move(available_slots_.back());
     available_slots_.pop_back();
     slot.reset_allocations();
