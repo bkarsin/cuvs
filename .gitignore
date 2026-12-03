@@ -31,6 +31,7 @@ rust/target/
 rust/Cargo.lock
 rmm_log.txt
 *.tar.gz
+.cursor
 
 ## example notebooks
 notebooks/simplewiki-2020-11-01-nq-distilbert-base-v1.pt

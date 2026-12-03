@@ -7,6 +7,7 @@
 
 #include "common.cuh"
 #include "fused_leaf_topk.cuh"
+#include "out_of_core/buffers.cuh"
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/logger.hpp>
@@ -450,7 +451,7 @@ inline auto plan_batches(const std::vector<segment>& segments,
 
   // Increasing size order keeps each batch's padded width close to its members' true sizes.
   // Padding waste is quadratic in the width.
-  std::sort(out.order.begin(), out.order.end(), [&](int64_t a, int64_t b) {
+  std::ranges::sort(out.order.begin(), out.order.end(), [&](int64_t a, int64_t b) {
     return segments[a].cand_count < segments[b].cand_count;
   });
 
@@ -493,11 +494,131 @@ inline auto plan_batches(const std::vector<segment>& segments,
     out.query_slab     = std::max(out.query_slab, rows * dim);
     out.dots           = std::max(out.dots, rows * cand_pad);
     if (!self_join) { out.cand_slab = std::max(out.cand_slab, nb * cand_pad * dim); }
-    out.batches.push_back(batch{pos, end, query_pad, cand_pad});
+    out.batches.push_back(batch{.begin=pos, .end=end, .query_pad=query_pad, .cand_pad=cand_pad});
     pos = end;
   }
   return out;
 }
+
+struct segmented_topk_context {
+  batch_plan batched;
+  fused_plan fused;
+
+  raft::device_vector_view<const id_t, int64_t> query_ids;
+  raft::device_vector_view<const id_t, int64_t> cand_ids;
+  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
+  raft::device_vector_view<const float, int64_t> norms;
+
+  std::optional<std::vector<segment_dev>> owned_h_segs; // TODO(sdickman): allocation is small, so in future use pool memory resource
+  std::optional<rmm::device_uvector<segment_dev>> owned_d_segs;
+  segment_dev* h_segs{nullptr};
+  segment_dev* d_segs{nullptr};
+
+  bool self_join;
+  const int64_t k;
+
+  explicit segmented_topk_context(const std::vector<segment>& segments,
+                                  raft::device_vector_view<const id_t, int64_t> query_ids,
+                                  raft::device_vector_view<const id_t, int64_t> cand_ids,
+                                  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+                                  raft::device_vector_view<const float, int64_t> norms,
+                                  const int64_t k,
+                                  cuda::stream_ref stream)
+    : query_ids(query_ids), cand_ids(cand_ids), dataset(dataset), norms(norms), k(k)
+  {
+    init_host_ctx(segments);
+    init_d_segs(segments, stream);
+  }
+
+  segmented_topk_context(const std::vector<segment>& segments,
+                         raft::device_vector_view<const id_t, int64_t> query_ids,
+                         raft::device_vector_view<const id_t, int64_t> cand_ids,
+                         raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+                         raft::device_vector_view<const float, int64_t> norms,
+                         const int64_t k,
+                         cuda::stream_ref stream,
+                         pinned_buffer::cpu_buffer_slot& pinned_buffer_slot,
+                         gpu_buffer::gpu_buffer_slot& gpu_buffer_slot)
+    : query_ids(query_ids), cand_ids(cand_ids), dataset(dataset), norms(norms), k(k)
+  {
+    init_host_ctx(segments);
+    init_d_segs(segments, stream, pinned_buffer_slot, gpu_buffer_slot);
+  }
+
+ private:
+  void init_host_ctx(const std::vector<segment>& segments)
+  {
+    RAFT_EXPECTS(cand_ids.extent(0) < static_cast<int64_t>(kInvalidId),
+                 "gpipnn: too many candidate slots to address with a 32-bit id");
+
+    // `check_params` bounds the fanouts and `leaf_degree`, which are the only sources of `k`, so a
+    // violation here means a caller inside the builder, not a user.
+    RAFT_EXPECTS(k >= 1 && k <= kMaxSelectK,
+      "gpipnn: segmented_topk supports k in [1, %zu] (got %zu)",
+      static_cast<size_t>(kMaxSelectK),
+      static_cast<size_t>(k));
+
+    const int64_t dim = dataset.extent(1);
+
+    // Both paths need the two id arrays to be one array, which is what `leaf_pick_range` passes.
+    // Detected here rather than asserted by the caller, so the equality stays a checked fact.
+    const bool same_ids = query_ids.data_handle() == cand_ids.data_handle();
+
+    // The batched path additionally needs *every* segment to score one range against itself, since
+    // it gathers a single slab and hands it to the GEMM as both operands. The fused path does not:
+    // it takes segments one at a time, so it tests the same ranges per segment and a leaf that had
+    // to be chunked costs only itself.
+    self_join = same_ids;
+    for (const auto& s : segments) {
+      self_join = self_join && s.query_begin == s.cand_begin && s.query_count == s.cand_count;
+    }
+
+    // Segments the fused leaf kernel can take leave the batched path entirely: it works from the
+    // dataset itself and shares none of the buffers the batch planner budgets. Partitioning up
+    // front keeps the two paths from having to agree about anything.
+    fused = plan_fused_segments(dataset.data_handle(), dim, k, same_ids, segments);
+
+    batched = plan_batches(segments, std::move(fused.batched), dim, self_join);
+  }
+
+  void populate_h_segs(const std::vector<segment>& segments)
+  {
+    // Every batch's descriptors are a contiguous window of the size-sorted order, so the whole
+    // array goes up in one transfer and each batch is handed a pointer into it.
+    for (size_t i = 0; i < batched.order.size(); ++i) {
+      h_segs[i] = to_device(segments[batched.order[i]]);
+    }
+  }
+
+  void init_d_segs(const std::vector<segment>& segments, cuda::stream_ref stream)
+  {
+    owned_h_segs.emplace(batched.order.size());
+    h_segs = owned_h_segs->data();
+    populate_h_segs(segments);
+    owned_d_segs.emplace(batched.order.size(), stream);
+    d_segs = owned_d_segs->data();
+    if (!batched.order.empty()) {
+      raft::update_device(d_segs, h_segs, batched.order.size(), stream);
+    }
+  }
+
+  void init_d_segs(const std::vector<segment>& segments,
+                   cuda::stream_ref stream,
+                   pinned_buffer::cpu_buffer_slot& pinned_buffer_slot,
+                   gpu_buffer::gpu_buffer_slot& gpu_buffer_slot)
+  {
+    h_segs = static_cast<segment_dev*>(
+      pinned_buffer_slot.allocate(
+        batched.order.size() * sizeof(segment_dev), alignof(segment_dev)));
+    populate_h_segs(segments);
+    d_segs = static_cast<segment_dev*>(
+      gpu_buffer_slot.allocate(
+        batched.order.size() * sizeof(segment_dev), alignof(segment_dev)));
+    if (!batched.order.empty()) {
+      raft::update_device(d_segs, h_segs, batched.order.size(), stream);
+    }
+  }
+};
 
 /**
  * For every query row in every segment, finds the `k` nearest candidates within that row's own
@@ -521,11 +642,8 @@ inline auto plan_batches(const std::vector<segment>& segments,
  *             is what distinguishes "leader X of bucket A" from "leader X of bucket B".
  */
 inline void segmented_topk(
+  segmented_topk_context ctx,
   raft::resources const& res,
-  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-  raft::device_vector_view<const float, int64_t> norms,
-  raft::device_vector_view<const id_t, int64_t> query_ids,
-  raft::device_vector_view<const id_t, int64_t> cand_ids,
   const std::vector<segment>& segments,
   int64_t k,
   bool exclude_self,
@@ -535,42 +653,17 @@ inline void segmented_topk(
     std::nullopt)
 {
   if (segments.empty()) { return; }
-  const int64_t dim = dataset.extent(1);
+  const int64_t dim = ctx.dataset.extent(1);
   auto stream       = raft::resource::get_cuda_stream(res).get();
-  RAFT_EXPECTS(cand_ids.extent(0) < static_cast<int64_t>(kInvalidId),
-               "gpipnn: too many candidate slots to address with a 32-bit id");
-  // `check_params` bounds the fanouts and `leaf_degree`, which are the only sources of `k`, so a
-  // violation here means a caller inside the builder, not a user.
-  RAFT_EXPECTS(k >= 1 && k <= kMaxSelectK,
-               "gpipnn: segmented_topk supports k in [1, %zu] (got %zu)",
-               static_cast<size_t>(kMaxSelectK),
-               static_cast<size_t>(k));
 
-  // Both paths need the two id arrays to be one array, which is what `leaf_pick_range` passes.
-  // Detected here rather than asserted by the caller, so the equality stays a checked fact.
-  const bool same_ids = query_ids.data_handle() == cand_ids.data_handle();
-
-  // The batched path additionally needs *every* segment to score one range against itself, since
-  // it gathers a single slab and hands it to the GEMM as both operands. The fused path does not:
-  // it takes segments one at a time, so it tests the same ranges per segment and a leaf that had
-  // to be chunked costs only itself.
-  bool self_join = same_ids;
-  for (const auto& s : segments) {
-    self_join = self_join && s.query_begin == s.cand_begin && s.query_count == s.cand_count;
-  }
-
-  // Segments the fused leaf kernel can take leave the batched path entirely: it works from the
-  // dataset itself and shares none of the buffers the batch planner budgets. Partitioning up
-  // front keeps the two paths from having to agree about anything.
-  auto fused  = plan_fused_segments(dataset.data_handle(), dim, k, same_ids, segments);
-  auto& order = fused.batched;
-  if (!fused.fused.empty()) {
-    launch_fused_leaf_topk(fused.block_m,
-                           fused.fused,
-                           dataset.data_handle(),
-                           norms.data_handle(),
-                           query_ids.data_handle(),
-                           cand_ids.data_handle(),
+  // TODO(sdickman): make sure all memory here is pinned as well for async copying
+  if (!ctx.fused.fused.empty()) {
+    launch_fused_leaf_topk(ctx.fused.block_m,
+                           ctx.fused.fused,
+                           ctx.dataset.data_handle(),
+                           ctx.norms.data_handle(),
+                           ctx.query_ids.data_handle(),
+                           ctx.cand_ids.data_handle(),
                            dim,
                            k,
                            exclude_self,
@@ -579,35 +672,24 @@ inline void segmented_topk(
                            out_cand_slots.has_value() ? out_cand_slots->data_handle() : nullptr,
                            stream);
   }
-  if (order.empty()) { return; }
+  if (ctx.batched.order.empty()) { return; }
 
-  const batch_plan plan = plan_batches(segments, std::move(order), dim, self_join);
-
-  // Every batch's descriptors are a contiguous window of the size-sorted order, so the whole array
-  // goes up in one transfer and each batch is handed a pointer into it.
-  std::vector<segment_dev> h_segs(plan.order.size());
-  for (size_t i = 0; i < plan.order.size(); i++) {
-    h_segs[i] = to_device(segments[plan.order[i]]);
-  }
-  rmm::device_uvector<segment_dev> d_segs(h_segs.size(), stream);
-  raft::update_device(d_segs.data(), h_segs.data(), h_segs.size(), stream);
-
-  rmm::device_uvector<half> query_slab(plan.query_slab, stream);
-  rmm::device_uvector<half> cand_slab(plan.cand_slab, stream);
-  rmm::device_uvector<float> dots(plan.dots, stream);
+  rmm::device_uvector<half> query_slab(ctx.batched.query_slab, stream);
+  rmm::device_uvector<half> cand_slab(ctx.batched.cand_slab, stream);
+  rmm::device_uvector<float> dots(ctx.batched.dots, stream);
 
   // Every batch scores into the same allocation, so one window covers the whole loop.
   const persisting_l2_window dots_window(
-    stream, dots.data(), plan.dots * static_cast<int64_t>(sizeof(float)));
+    stream, dots.data(), ctx.batched.dots * static_cast<int64_t>(sizeof(float)));
 
-  for (const auto& b : plan.batches) {
+  for (const auto& b : ctx.batched.batches) {
     const int64_t query_pad  = b.query_pad;
     const int64_t cand_pad   = b.cand_pad;
     const int64_t nb         = static_cast<int64_t>(b.end - b.begin);
     const int64_t rows       = nb * query_pad;
-    const segment_dev* b_seg = d_segs.data() + b.begin;
-    launch_gather_padded(dataset.data_handle(),
-                         query_ids.data_handle(),
+    const segment_dev* b_seg = ctx.d_segs + b.begin;
+    launch_gather_padded(ctx.dataset.data_handle(),
+                         ctx.query_ids.data_handle(),
                          b_seg,
                          true,
                          query_pad,
@@ -618,9 +700,9 @@ inline void segmented_topk(
     // A self-join's two slabs are the same rows in the same padded layout, so the second gather
     // would write the bytes the first just wrote.
     const half* cand_operand = query_slab.data();
-    if (!self_join) {
-      launch_gather_padded(dataset.data_handle(),
-                           cand_ids.data_handle(),
+    if (!ctx.self_join) {
+      launch_gather_padded(ctx.dataset.data_handle(),
+                           ctx.cand_ids.data_handle(),
                            b_seg,
                            false,
                            cand_pad,
@@ -647,7 +729,7 @@ inline void segmented_topk(
                                                cand_operand,
                                                CUDA_R_16F,
                                                static_cast<int>(dim),
-                                               (self_join ? query_pad : cand_pad) * dim,
+                                               (ctx.self_join ? query_pad : cand_pad) * dim,
                                                query_slab.data(),
                                                CUDA_R_16F,
                                                static_cast<int>(dim),
@@ -672,9 +754,9 @@ inline void segmented_topk(
                           threads,
                           fused_topk_kernel<decltype(tag)::value>,
                           dots.data(),
-                          norms.data_handle(),
-                          query_ids.data_handle(),
-                          cand_ids.data_handle(),
+                          ctx.norms.data_handle(),
+                          ctx.query_ids.data_handle(),
+                          ctx.cand_ids.data_handle(),
                           b_seg,
                           rows,
                           query_pad,

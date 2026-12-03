@@ -23,6 +23,7 @@
 #include <thrust/fill.h>
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -137,11 +138,10 @@ inline auto leaf_pick_range(raft::resources const& res,
 
   const id_t* members = leaves.members.data() + base;
   auto members_view   = raft::make_device_vector_view<const id_t, int64_t>(members, n_members);
-  segmented_topk(res,
-                 dataset,
-                 norms,
-                 members_view,
-                 members_view,
+  segmented_topk_context ctx{
+    segments, members_view, members_view, dataset, norms, k, cuda::stream_ref{stream}};
+  segmented_topk(std::move(ctx),
+                 res,
                  segments,
                  k,
                  true,

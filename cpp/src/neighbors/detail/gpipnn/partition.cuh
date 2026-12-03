@@ -43,9 +43,7 @@ namespace cuvs::neighbors::experimental::gpipnn::detail {
  * Offsets are mirrored on the host because every round has to decide, per run, how many leaders
  * to sample and how to chunk its queries.
  */
-struct runs {
-  rmm::device_uvector<id_t> members;
-  rmm::device_uvector<int64_t> offsets;
+struct run_layout {
   std::vector<int64_t> h_offsets;
   /**
    * Top-level bucket each run descends from, one entry per run.
@@ -62,8 +60,6 @@ struct runs {
    */
   std::vector<int64_t> h_bucket;
 
-  explicit runs(cuda::stream_ref stream) : members(0, stream), offsets(0, stream) {}
-
   [[nodiscard]] auto count() const -> int64_t
   {
     return h_offsets.empty() ? 0 : static_cast<int64_t>(h_offsets.size()) - 1;
@@ -72,14 +68,15 @@ struct runs {
   [[nodiscard]] auto total() const -> int64_t { return h_offsets.empty() ? 0 : h_offsets.back(); }
 };
 
-struct gpu_runs {
-  id_t* members{nullptr};
-  int64_t* offsets{nullptr};
+struct runs : run_layout {
+  rmm::device_uvector<id_t> members;
+  rmm::device_uvector<int64_t> offsets;
+
+  explicit runs(cuda::stream_ref stream) : members(0, stream), offsets(0, stream) {}
 };
 
-struct cpu_runs {
-  std::vector<id_t> members;
-  std::vector<int64_t> offsets;
+struct cpu_runs : run_layout {
+  std::vector<id_t> h_members;
 };
 
 
@@ -398,7 +395,7 @@ inline void assign_then_sort_round(
     const int64_t max_chunk = std::min(max_query_chunk(budget, p.slot_count, dim), p.member_count);
     for (int64_t q = 0; q < p.member_count; q += max_chunk) {
       segments.push_back(segment{
-        p.member_begin + q, std::min(max_chunk, p.member_count - q), p.slot_begin, p.slot_count});
+        .query_begin=p.member_begin + q, .query_count=std::min(max_chunk, p.member_count - q), .cand_begin=p.slot_begin, .cand_count=p.slot_count});
     }
   }
 
@@ -412,11 +409,13 @@ inline void assign_then_sort_round(
     rmm::device_uvector<id_t> sel_ids(n_total, stream);
     rmm::device_uvector<id_t> sel_slots(n_total, stream);
 
-    segmented_topk(res,
-                   dataset,
-                   norms,
-                   raft::make_device_vector_view<const id_t, int64_t>(in.members.data(), n_rows),
-                   raft::make_device_vector_view<const id_t, int64_t>(leaders.data(), total_slots),
+    auto query_ids = raft::make_device_vector_view<const id_t, int64_t>(in.members.data(), n_rows);
+    auto cand_ids = raft::make_device_vector_view<const id_t, int64_t>(leaders.data(), total_slots);
+    segmented_topk_context ctx{
+      segments, query_ids, cand_ids, dataset, norms, fanout, cuda::stream_ref{stream}};
+
+    segmented_topk(std::move(ctx),
+                   res,
                    segments,
                    fanout,
                    false,
