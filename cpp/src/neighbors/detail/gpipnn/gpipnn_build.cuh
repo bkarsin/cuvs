@@ -56,8 +56,6 @@ void build_graph(raft::resources const& res,
   rmm::device_uvector<float> norms(0, gpu_alloc_stream);
   const half* scoring_data = nullptr; // TODO(sdickman): get rid of raw pointer here
 
-  pageable_buffer host_buffer{static_cast<std::ptrdiff_t>(params.num_cpu_buffer_slots),
-                              static_cast<std::size_t>(params.cpu_buffer_size)};
   pinned_buffer pinned_host_buffer{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots), res}; // TODO(sdickman): don't use a buffer, use a single pool
   gpu_buffer device_buffer{static_cast<std::ptrdiff_t>(params.num_gpu_buffer_slots),
                            static_cast<std::size_t>(params.gpu_buffer_size),
@@ -147,7 +145,6 @@ void build_graph(raft::resources const& res,
                                       norms_view,
                                       params,
                                       device_buffer,
-                                      host_buffer,
                                       pinned_host_buffer},
       job_synchronizer,
       cpu_queue));

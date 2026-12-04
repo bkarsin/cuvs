@@ -51,7 +51,6 @@ struct ball_carve_context {
   rmm::device_uvector<int64_t> slot_bucket;
   std::vector<int64_t> host_slot_bucket;
   run_layout& leaves;
-  pageable_slot pageable_buffer_slot;
   int64_t n_slots;
   int64_t n_total;
 
@@ -64,7 +63,6 @@ struct ball_carve_context {
                      rmm::device_uvector<int64_t> slot_bucket,
                      std::vector<int64_t> host_slot_bucket,
                      run_layout& leaves,
-                     pageable_slot pageable_buffer_slot,
                      int64_t n_slots,
                      int64_t n_total)
     : completion_event{std::move(completion_event)},
@@ -76,7 +74,6 @@ struct ball_carve_context {
       slot_bucket{std::move(slot_bucket)},
       host_slot_bucket{std::move(host_slot_bucket)},
       leaves{leaves},
-      pageable_buffer_slot{std::move(pageable_buffer_slot)},
       n_slots{n_slots},
       n_total{n_total}
   {
@@ -236,7 +233,6 @@ struct single_stage_ball_carve_context {
   raft::device_vector_view<const float, int64_t> norms;
   const index_params& params;
   gpu_buffer& buffer_dev;
-  pageable_buffer& buffer_host;
   pinned_buffer& buffer_pinned;
 
   template <typename Runs>
@@ -249,7 +245,6 @@ struct single_stage_ball_carve_context {
     raft::device_vector_view<const float, int64_t> norms,
     const index_params& params,
     gpu_buffer& buffer_dev,
-    pageable_buffer& buffer_host,
     pinned_buffer& buffer_pinned)
     : leaves{leaves},
       leaders{leaders},
@@ -258,7 +253,6 @@ struct single_stage_ball_carve_context {
       norms{norms},
       params{params},
       buffer_dev{buffer_dev},
-      buffer_host{buffer_host},
       buffer_pinned{buffer_pinned}
   {
     if constexpr (std::is_same_v<Runs, cpu_runs>) { // TODO(sdickman): this is a TEMPORARY hacky solution
@@ -491,7 +485,6 @@ private:
       d2h_copy_stream.get(), compute_event.value(), cudaEventWaitDefault));
     // **************************************** //
 
-    auto pageable_buffer_slot = context_.buffer_host.get_slot();
     rmm::device_uvector<int64_t> slot_begin{
       static_cast<std::size_t>(total_slots + 1), d2h_copy_stream, pinned_mr};
     rmm::device_uvector<id_t> host_keys{
@@ -529,7 +522,6 @@ private:
                                std::move(slot_bucket),
                                std::move(host_slot_bucket),
                                context_.leaves,
-                               std::move(pageable_buffer_slot),
                                total_slots,
                                n_total};
     cpu_work_queue_.push_job(std::make_unique<ball_gather_finalize>(

@@ -215,6 +215,14 @@ struct pinned_vector_resource {
     access.flags         = cudaMemAccessFlagsProtReadWrite;
 
     cudaMemPoolSetAccess(pool.handle, &access, 1);
+
+    // Make sure the pool starts with some memory to avoid stalling initial jobs
+    constexpr std::size_t kInitialPoolSize = std::size_t{128} << 20;
+    void* warmup_allocation{};
+    RAFT_CUDA_TRY(
+      cudaMallocFromPoolAsync(&warmup_allocation, kInitialPoolSize, pool.handle, nullptr));
+    RAFT_CUDA_TRY(cudaFreeAsync(warmup_allocation, nullptr));
+    RAFT_CUDA_TRY(cudaStreamSynchronize(nullptr));
   }
 };
 
