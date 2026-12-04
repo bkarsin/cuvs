@@ -17,6 +17,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
@@ -24,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <random>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -54,21 +56,17 @@ void build_graph(raft::resources const& res,
   rmm::device_uvector<float> norms(0, gpu_alloc_stream);
   const half* scoring_data = nullptr; // TODO(sdickman): get rid of raw pointer here
 
-  constexpr std::ptrdiff_t kNumWorkers = 5;
-  constexpr std::ptrdiff_t kNumCPUBufferSlots = 5; // will be calculated
-  constexpr std::ptrdiff_t kNumPinnedBufferSlots = 5; // will be calculated
-  constexpr std::ptrdiff_t kNumGPUBufferSlots = 3; // supports pipeline parallelism between h2d, kernel, d2h for single worker
-  constexpr std::size_t kCPUBufferSize = std::size_t{1} << 20; // will be calculate
-  constexpr std::size_t kPinnedBufferSize = std::size_t{1} << 10; // will be calculate
-  constexpr std::size_t kGPUBufferSize = std::size_t{1} << 10; // will be calculate
-
-  pageable_buffer host_buffer{kNumCPUBufferSlots, kCPUBufferSize};
-  pinned_buffer pinned_host_buffer{kNumPinnedBufferSlots, kPinnedBufferSize};
-  gpu_buffer device_buffer{kNumGPUBufferSlots, kGPUBufferSize, gpu_alloc_stream};
+  pageable_buffer host_buffer{static_cast<std::ptrdiff_t>(params.num_cpu_buffer_slots),
+                              static_cast<std::size_t>(params.cpu_buffer_size)};
+  pinned_buffer pinned_host_buffer{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots),
+                                   static_cast<std::size_t>(params.pinned_buffer_size)};
+  gpu_buffer device_buffer{static_cast<std::ptrdiff_t>(params.num_gpu_buffer_slots),
+                           static_cast<std::size_t>(params.gpu_buffer_size),
+                           gpu_alloc_stream};
 
   // job.synchronize() must be called after the last job is added to the queues
   compute_job_synchronizer job_synchronizer;
-  gpipnn_host_manager host_manager{kNumWorkers};
+  gpipnn_host_manager host_manager{static_cast<std::ptrdiff_t>(params.num_workers)};
   gpipnn_dev_manager dev_manager{res};
   auto& cpu_queue = host_manager.get_work_queue();
   auto& gpu_queue = dev_manager.get_work_queue();
@@ -125,21 +123,34 @@ void build_graph(raft::resources const& res,
     /* target_size */ .target_size=std::max<int64_t>(1, n_rows * params.fanout_level0 / n_leaders),
     /* max_leaders */ .max_leaders=n_leaders};
 
-  rmm::device_uvector<id_t> placeholder_leaders(0, gpu_alloc_stream);
-  auto placeholder_leaders_view =
-    raft::make_device_vector_view<id_t>(placeholder_leaders.data(), 0);
+  // resevoir sampling
+  std::vector<id_t> h_leaders(n_leaders);
+  for (int64_t i = 0; i < n_leaders; ++i) {
+    h_leaders[i] = static_cast<id_t>(i);
+  }
+  std::mt19937_64 leader_rng{params.seed};
+  for (int64_t i = n_leaders; i < n_rows; ++i) {
+    const int64_t selected = std::uniform_int_distribution<int64_t>{0, i}(leader_rng);
+    if (selected < n_leaders) { h_leaders[selected] = static_cast<id_t>(i); }
+  }
+  rmm::device_uvector<id_t> leaders(n_leaders, gpu_alloc_stream);
+  raft::update_device(
+    leaders.data(), h_leaders.data(), h_leaders.size(), gpu_alloc_stream);
+  auto leaders_view =
+    raft::make_device_vector_view<const id_t, int64_t>(leaders.data(), n_leaders);
+
   for (auto& chunk : initial_runs) {
     gpu_queue.push_job(std::make_unique<single_stage_ball_carve>(
-      std::move(chunk),
-      placeholder_leaders_view,
-      config,
-      scoring_view,
-      norms_view,
-      params,
+      single_stage_ball_carve_context{std::move(chunk),
+                                      leaders_view,
+                                      config,
+                                      scoring_view,
+                                      norms_view,
+                                      params,
+                                      device_buffer,
+                                      host_buffer,
+                                      pinned_host_buffer},
       job_synchronizer,
-      device_buffer,
-      host_buffer,
-      pinned_host_buffer,
       cpu_queue));
   }
   job_synchronizer.synchronize();

@@ -23,11 +23,11 @@
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
-#include <cub/device/device_reduce.cuh>
-#include <thrust/iterator/transform_iterator.h>
+#include <cub/device/device_radix_sort.cuh>
+#include <thrust/binary_search.h>
+#include <thrust/iterator/counting_iterator.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -37,6 +37,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <optional>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
@@ -46,60 +47,45 @@ struct overload : Ts ... {
     using Ts::operator() ...;
 };
 
-struct invalid_id_count_op {
-  __host__ __device__ auto operator()(id_t key) const -> int64_t
-  {
-    return key == kInvalidId ? 1 : 0;
-  }
-};
-
 struct ball_carve_context {
   cuda_event completion_event;
   std::variant<cpu_runs, runs> leaves;
-  rmm::device_uvector<id_t> d_keys;
-  rmm::device_uvector<id_t> d_vals;
-  const int64_t* n_invalid;
-  const int64_t* slot_bucket;
-  int64_t n_slots;
   const id_t* keys;
   const id_t* values;
+  pageable_buffer::cpu_buffer_slot pageable_buffer_slot;
+  pinned_buffer::cpu_buffer_slot pinned_buffer_slot;
+  const int64_t* slot_begin;
+  const int64_t* slot_bucket;
+  int64_t n_slots;
   int64_t n_total;
 
   ball_carve_context(cuda_event completion_event,
                      std::variant<cpu_runs, runs> leaves,
-                     rmm::device_uvector<id_t> d_keys,
-                     rmm::device_uvector<id_t> d_vals,
-                     pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
-                     pinned_buffer::cpu_buffer_slot pinned_buffer_slot,
-                     const int64_t* n_invalid,
-                     const int64_t* slot_bucket,
-                     int64_t n_slots,
                      const id_t* keys,
                      const id_t* values,
+                     pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
+                     pinned_buffer::cpu_buffer_slot pinned_buffer_slot,
+                     const int64_t* slot_begin,
+                     const int64_t* slot_bucket,
+                     int64_t n_slots,
                      int64_t n_total)
     : completion_event{std::move(completion_event)},
       leaves{std::move(leaves)},
-      d_keys{std::move(d_keys)},
-      d_vals{std::move(d_vals)},
-      n_invalid{n_invalid},
-      slot_bucket{slot_bucket},
-      n_slots{n_slots},
       keys{keys},
       values{values},
-      n_total{n_total},
-      pageable_buffer_slot_{std::move(pageable_buffer_slot)},
-      pinned_buffer_slot_{std::move(pinned_buffer_slot)}
+      pageable_buffer_slot{std::move(pageable_buffer_slot)},
+      pinned_buffer_slot{std::move(pinned_buffer_slot)},
+      slot_begin{slot_begin},
+      slot_bucket{slot_bucket},
+      n_slots{n_slots},
+      n_total{n_total}
   {
   }
-
-private:
-  pageable_buffer::cpu_buffer_slot pageable_buffer_slot_;
-  pinned_buffer::cpu_buffer_slot pinned_buffer_slot_;
 };
 
-class ball_carve_gather final : public cpu_job {
+class ball_gather_finalize final : public cpu_job {
 public:
-  ball_carve_gather(
+ball_gather_finalize(
     compute_job_synchronizer& synchronizer,
     std::size_t dependency_id,
     ball_carve_context context)
@@ -113,11 +99,12 @@ private:
   void execute_impl(std::string_view log_prefix) override
   {
     RAFT_CUDA_TRY(cudaEventSynchronize(context_.completion_event.value()));
-    log_message(log_prefix,
-                "Executing ball carve gather job ",
-                id_,
-                " after dependency ",
-                dependency_id_);
+    const auto n_valid = context_.slot_begin[context_.n_slots];
+    if (n_valid == 0) {
+      // No candidates are valid so do no work
+      return;
+    }
+
   }
 
   std::size_t dependency_id_;
@@ -239,31 +226,49 @@ private:
   const half*& scoring_data_;
 };
 
-class single_stage_ball_carve final : public gpu_job {
-public:
+struct single_stage_ball_carve_context {
+  std::variant<cpu_runs, runs> leaves;
+  raft::device_vector_view<const id_t, int64_t> leaders;
+  round_config config;
+  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
+  raft::device_vector_view<const float, int64_t> norms;
+  const index_params& params;
+  gpu_buffer& buffer_dev;
+  pageable_buffer& buffer_host;
+  pinned_buffer& buffer_pinned;
+
   template <typename Runs>
     requires(std::is_same_v<Runs, cpu_runs> || std::is_same_v<Runs, runs>)
-  single_stage_ball_carve(Runs leaves,
-    raft::device_vector_view<id_t> leaders,
+  single_stage_ball_carve_context(
+    Runs leaves,
+    raft::device_vector_view<const id_t, int64_t> leaders,
     round_config config,
     raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
     raft::device_vector_view<const float, int64_t> norms,
     const index_params& params,
-    compute_job_synchronizer& synchronizer,
-    gpu_buffer& gpu_buffer,
-    pageable_buffer& pageable_buffer,
-    pinned_buffer& pinned_buffer,
-    cpu_work_queue& cpu_work_queue)
+    gpu_buffer& buffer_dev,
+    pageable_buffer& buffer_host,
+    pinned_buffer& buffer_pinned)
+    : leaves{std::move(leaves)},
+      leaders{leaders},
+      config{config},
+      dataset{dataset},
+      norms{norms},
+      params{params},
+      buffer_dev{buffer_dev},
+      buffer_host{buffer_host},
+      buffer_pinned{buffer_pinned}
+  {
+  }
+};
+
+class single_stage_ball_carve final : public gpu_job {
+public:
+  single_stage_ball_carve(single_stage_ball_carve_context context,
+                          compute_job_synchronizer& synchronizer,
+                          cpu_work_queue& cpu_work_queue)
     : gpu_job{synchronizer},
-      leaves_{std::move(leaves)},
-      leaders_{leaders},
-      config_{config},
-      dataset_{dataset},
-      norms_{norms},
-      params_{params},
-      gpu_buffer_{gpu_buffer},
-      pageable_buffer_{pageable_buffer},
-      pinned_buffer_{pinned_buffer},
+      context_{std::move(context)},
       cpu_work_queue_{cpu_work_queue}
     {
     }
@@ -275,12 +280,13 @@ private:
                     std::string_view log_prefix) override
   {
     auto compute_stream = raft::resource::get_cuda_stream(compute_res);
+    // TODO(sdickman): consider using inheritance on run_layout to make this logic less janky
     const auto& layout = std::visit(
-      [](const auto& leaves) -> const run_layout& { return leaves; }, leaves_);
+      [](const auto& leaves) -> const run_layout& { return leaves; }, context_.leaves);
     const int64_t n_runs = layout.count();
     const int64_t n_rows = layout.total();
-    const auto fanout = config_.fanout;
-    const auto seed = params_.seed;
+    const auto fanout = context_.config.fanout;
+    const auto seed = context_.params.seed;
 
     if (n_runs == 0) {
       // No CPU job pushed and no GPU work recorded as a result
@@ -292,7 +298,7 @@ private:
     int64_t* offsets{nullptr};
     const auto& h_bucket = layout.h_bucket;
 
-    auto& gpu_buffer_slot = gpu_buffer_.get_slot(h2d_copy_stream);
+    auto& gpu_buffer_slot = context_.buffer_dev.get_slot(h2d_copy_stream);
     std::visit(overload{
       [&](runs& leaves) {
         members = leaves.members.data(); // TODO(sdickman): keep in mind data lifetime
@@ -312,11 +318,11 @@ private:
         //                     leaves.h_offsets.size(),
         //                     h2d_copy_stream);
       }
-    }, leaves_);
+    }, context_.leaves);
 
     // Reserve slots: one per pass-through run, `n_sub` per run being subdivided. A slot inherits
     // its run's bucket, which is how the top-level grouping survives a round.
-    auto pinned_buffer_slot = pinned_buffer_.get_slot();
+    auto pinned_buffer_slot = context_.buffer_pinned.get_slot();
     auto* h_plan = static_cast<run_plan*>(
       pinned_buffer_slot.allocate(n_runs * sizeof(run_plan), alignof(run_plan)));
     int64_t total_slots = 0;
@@ -335,15 +341,16 @@ private:
       rank_in_bucket++;
       // A run must offer at least `fanout` leaders, so
       // one too small to do that passes through even if it exceeds the size threshold.
-      const int64_t max_sub = std::min(config_.max_leaders, size);
-      if (size <= config_.split_above || max_sub < fanout) {
+      const int64_t max_sub = std::min(context_.config.max_leaders, size);
+      if (size <= context_.config.split_above || max_sub < fanout) {
         p.is_split   = false;
         p.slot_count = 1;
         total_slots += 1;
         continue;
       }
       // Overlap multiplies the member count by `fanout`
-      int64_t n_sub = (size * fanout + config_.target_size - 1) / config_.target_size;
+      int64_t n_sub =
+        (size * fanout + context_.config.target_size - 1) / context_.config.target_size;
       n_sub         = std::clamp<int64_t>(n_sub, fanout, max_sub);
       p.is_split    = true;
       p.slot_count  = n_sub;
@@ -365,7 +372,7 @@ private:
     // Chunk each run's queries so no segment's working set overruns the L2 cache budget. All chunks
     // of a run share its leader range, which lets one dense call serve every run at once.
     const int64_t budget = l2_cache_bytes();
-    const int64_t dim    = dataset_.extent(1);
+    const int64_t dim    = context_.dataset.extent(1);
     std::vector<segment> segments;
     for (int64_t r = 0; r < n_runs; ++r) {
       const auto& p = h_plan[r];
@@ -378,12 +385,13 @@ private:
     }
 
     auto query_ids = raft::make_device_vector_view<const id_t, int64_t>(members, n_rows);
-    auto cand_ids = raft::make_device_vector_view<const id_t, int64_t>(leaders_.data_handle(), total_slots);
+    auto cand_ids = raft::make_device_vector_view<const id_t, int64_t>(
+      context_.leaders.data_handle(), total_slots);
     segmented_topk_context ctx{segments,
                                query_ids,
                                cand_ids,
-                               dataset_,
-                               norms_,
+                               context_.dataset,
+                               context_.norms,
                                fanout,
                                h2d_copy_stream,
                                pinned_buffer_slot,
@@ -400,10 +408,16 @@ private:
     // pass-through runs are never written and never read. Only the assigned slot matters, so no
     // distances are needed.
     const int64_t n_total = n_rows * fanout;
-    rmm::device_uvector<id_t> keys(n_total, compute_stream); // TODO(sdickman) track lifetime
-    rmm::device_uvector<id_t> vals(n_total, compute_stream); // TODO(sdickman) track lifetime
+    const size_t kv_buffer_size = static_cast<size_t>(n_total) * sizeof(id_t);
+    auto* kv_buffer = static_cast<std::byte*>(
+      gpu_buffer_slot.allocate(4 * kv_buffer_size, alignof(id_t)));
+    auto* keys     = reinterpret_cast<id_t*>(kv_buffer);
+    auto* keys_alt = reinterpret_cast<id_t*>(kv_buffer + kv_buffer_size);
+    auto* vals     = reinterpret_cast<id_t*>(kv_buffer + 2 * kv_buffer_size);
+    auto* vals_alt = reinterpret_cast<id_t*>(kv_buffer + 3 * kv_buffer_size);
 
     {
+      // TODO(sdickman): find a way to make this not block execution; same with allocations inside segmented topk (use allocation pool)
       rmm::device_uvector<id_t> sel_ids(n_total, compute_stream);
       rmm::device_uvector<id_t> sel_slots(n_total, compute_stream);
 
@@ -440,24 +454,49 @@ private:
                           sel_slots.data(),
                           n_runs,
                           fanout,
-                          keys.data(),
-                          vals.data());
+                          keys,
+                          vals);
     }
 
-    auto* d_n_invalid =
-      static_cast<int64_t*>(gpu_buffer_slot.allocate(sizeof(int64_t), alignof(int64_t)));
-    auto invalid_flags =
-      thrust::make_transform_iterator(keys.data(), invalid_id_count_op{});
-    size_t reduce_bytes = 0;
-    RAFT_CUDA_TRY(cub::DeviceReduce::Sum(
-      nullptr, reduce_bytes, invalid_flags, d_n_invalid, n_total, compute_stream.get()));
-    rmm::device_buffer count_buffer(reduce_bytes, compute_stream);
-    RAFT_CUDA_TRY(cub::DeviceReduce::Sum(count_buffer.data(),
-                                         reduce_bytes,
-                                         invalid_flags,
-                                         d_n_invalid,
-                                         n_total,
-                                         compute_stream.get()));
+    // TODO(sdickman): optimize for the n_valid = 0 case. This regresses from the original version
+    // by always running the radix sort.
+    // Real slots are below `n_slots`, so only those bits can separate two keys; `kInvalidId` keeps
+    // its all-ones value and still sorts last.
+    cub::DoubleBuffer<id_t> d_keys(keys, keys_alt);
+    cub::DoubleBuffer<id_t> d_vals(vals, vals_alt);
+    size_t sort_workspace_bytes = 0;
+    const int end_bit           = std::max(1, key_bits(total_slots));
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                   sort_workspace_bytes,
+                                                   d_keys,
+                                                   d_vals,
+                                                   n_total,
+                                                   0,
+                                                   end_bit,
+                                                   compute_stream.get()));
+    auto* sort_workspace = gpu_buffer_slot.allocate(
+      sort_workspace_bytes, alignof(std::max_align_t));
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(sort_workspace,
+                                                   sort_workspace_bytes,
+                                                   d_keys,
+                                                   d_vals,
+                                                   n_total,
+                                                   0,
+                                                   end_bit,
+                                                   compute_stream.get()));
+    keys = d_keys.Current();
+    vals = d_vals.Current();
+
+    // Binary-search every slot boundary in the sorted keys. Searching the full range is valid
+    // because kInvalidId sorts after every real slot; slot_begin[total_slots] is therefore n_valid.
+    auto* d_slot_begin = static_cast<int64_t*>(gpu_buffer_slot.allocate(
+      (total_slots + 1) * sizeof(int64_t), alignof(int64_t)));
+    thrust::lower_bound(raft::resource::get_thrust_policy(compute_res),
+                        keys,
+                        keys + n_total,
+                        thrust::counting_iterator<id_t>(0),
+                        thrust::counting_iterator<id_t>(static_cast<id_t>(total_slots + 1)),
+                        d_slot_begin);
 
     // ********** COMPLETE GPU WORK ********** //
     cuda_event compute_event;
@@ -466,28 +505,16 @@ private:
       d2h_copy_stream.get(), compute_event.value(), cudaEventWaitDefault));
     // **************************************** //
 
-    // RAFT_CUDA_TRY(cudaStreamWaitEvent(
-    //   d2h_copy_stream.get(), h2d_copy_event.value(), cudaEventWaitDefault));
-
-    // runs next(gpu_alloc_stream);
-    // assign_then_sort_round(compute_res, dataset_, norms_, device_leaves, config_, params_.seed, next);
-
-    // Call segmented top-k
-    // Emit pairs
-    // Group into runs
-    // Reserve a pinned buffer slot and copy to it
-    // Launch a CPU gather job that waits on the copy
-
-    auto pageable_buffer_slot = pageable_buffer_.get_slot();
-    auto* h_n_invalid = static_cast<int64_t*>(
-      pinned_buffer_slot.allocate(sizeof(int64_t), alignof(int64_t)));
+    auto pageable_buffer_slot = context_.buffer_host.get_slot();
+    auto* h_slot_begin = static_cast<int64_t*>(pinned_buffer_slot.allocate(
+      (total_slots + 1) * sizeof(int64_t), alignof(int64_t)));
     auto* h_keys = static_cast<id_t*>(
       pinned_buffer_slot.allocate(n_total * sizeof(id_t), alignof(id_t)));
     auto* h_values = static_cast<id_t*>(
       pinned_buffer_slot.allocate(n_total * sizeof(id_t), alignof(id_t)));
-    raft::update_host(h_n_invalid, d_n_invalid, 1, d2h_copy_stream);
-    raft::update_host(h_keys, keys.data(), n_total, d2h_copy_stream);
-    raft::update_host(h_values, vals.data(), n_total, d2h_copy_stream);
+    raft::update_host(h_slot_begin, d_slot_begin, total_slots + 1, d2h_copy_stream);
+    raft::update_host(h_keys, keys, n_total, d2h_copy_stream);
+    raft::update_host(h_values, vals, n_total, d2h_copy_stream);
 
     // ********** COMPLETE D2H FINALIZE ********** //
     cuda_event d2h_copy_event;
@@ -498,30 +525,20 @@ private:
     log_message(log_prefix, "Staged single_stage_ball_carve job ", id_);
 
     ball_carve_context context{std::move(d2h_copy_event),
-                               std::move(leaves_),
-                               std::move(keys),
-                               std::move(vals),
-                               std::move(pageable_buffer_slot),
-                               std::move(pinned_buffer_slot),
-                               h_n_invalid,
-                               slot_bucket,
-                               total_slots,
+                               std::move(context_.leaves),
                                h_keys,
                                h_values,
+                               std::move(pageable_buffer_slot),
+                               std::move(pinned_buffer_slot),
+                               h_slot_begin,
+                               slot_bucket,
+                               total_slots,
                                n_total};
-    cpu_work_queue_.push_job(std::make_unique<ball_carve_gather>(
+    cpu_work_queue_.push_job(std::make_unique<ball_gather_finalize>(
       synchronizer_, id_, std::move(context)));
 }
   
-  std::variant<cpu_runs, runs> leaves_;
-  raft::device_vector_view<id_t> leaders_;
-  round_config config_;
-  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;
-  raft::device_vector_view<const float, int64_t> norms_;
-  const index_params& params_;
-  gpu_buffer& gpu_buffer_;
-  pageable_buffer& pageable_buffer_;
-  pinned_buffer& pinned_buffer_;
+  single_stage_ball_carve_context context_;
   cpu_work_queue& cpu_work_queue_;
 };
 
@@ -623,5 +640,60 @@ private:
   accumulator& acc_;
   runs& leaves_;
 };
+
+// struct sample_leaders_context {
+//   // TODO(sdickman): consider not making this context since std::optional is a little hacky here
+//   // It does allow allocation to be deferred however to the sample_leaders job
+//   std::optional<rmm::device_uvector<id_t>> leaders;
+//   rmm::device_uvector<run_plan> d_plan;
+//   const int64_t total_slots;
+//   const int64_t n_runs;
+//   const id_t* members;
+
+//   explicit sample_leaders_context(rmm::device_uvector<run_plan> d_plan,
+//     const int64_t total_slots,
+//     const int64_t n_runs,
+//     const id_t* members)
+//     : total_slots(total_slots), n_runs(n_runs), members(members), d_plan(std::move(d_plan))
+//   {
+//   }
+// };
+
+// class sample_leaders final : public gpu_job {
+//   public:
+//   sample_leaders(sample_leaders_context context,
+//                             compute_job_synchronizer& synchronizer,
+//                           const cuda_event& dependency_event)
+//       : gpu_job{synchronizer},
+//         context_{std::move(context)},
+//         dependency_event_{dependency_event}
+//       {
+//       }
+
+//   private:
+//     void execute_impl(raft::resources const& compute_res,
+//                       cuda::stream_ref h2d_copy_stream,
+//                       cuda::stream_ref d2h_copy_stream,
+//                       std::string_view log_prefix) override
+//     {
+//       auto compute_stream = raft::resource::get_cuda_stream(compute_res);
+
+//       log_message(log_prefix, "Executing sample leaders GPU job ", id_);
+
+//       context_.leaders.emplace(context_.total_slots, compute_stream);
+
+//       raft::launch_kernel(compute_res,
+//         context_.n_runs,
+//         kBlockSize,
+//         sample_leaders_kernel,
+//         context_.members,
+//         context_.d_plan.data(),
+//         context_.n_runs,
+//         context_.leaders->data());
+//     }
+//   sample_leaders_context context_;
+//   const cuda_event& dependency_event_;
+//   static constexpr auto kBlockSize = 128;
+// };
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

@@ -42,13 +42,24 @@ struct options {
   uint32_t k        = 10;
   uint32_t itopk    = 128;
   double min_recall = 0.9;
+  uint32_t num_workers               = 5;
+  uint32_t num_cpu_buffer_slots      = 5;
+  uint32_t num_pinned_buffer_slots   = 5;
+  uint32_t num_gpu_buffer_slots      = 3;
+  uint64_t cpu_buffer_size           = uint64_t{1} << 20;
+  uint64_t pinned_buffer_size        = uint64_t{1} << 10;
+  uint64_t gpu_buffer_size           = uint64_t{1} << 10;
 };
 
 auto usage(std::ostream& output, const char* program) -> void
 {
   output << "usage: " << program
          << " --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]\n"
-            "       [--k N] [--itopk N] [--min-recall R]\n";
+            "       [--k N] [--itopk N] [--min-recall R]\n"
+            "       [--num-workers N] [--num-cpu-buffer-slots N]\n"
+            "       [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N]\n"
+            "       [--cpu-buffer-size BYTES] [--pinned-buffer-size BYTES]\n"
+            "       [--gpu-buffer-size BYTES]\n";
 }
 
 auto parse_options(int argc, char** argv) -> options
@@ -76,6 +87,20 @@ auto parse_options(int argc, char** argv) -> options
       result.itopk = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--min-recall") {
       result.min_recall = std::stod(value());
+    } else if (argument == "--num-workers") {
+      result.num_workers = static_cast<uint32_t>(std::stoul(value()));
+    } else if (argument == "--num-cpu-buffer-slots") {
+      result.num_cpu_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
+    } else if (argument == "--num-pinned-buffer-slots") {
+      result.num_pinned_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
+    } else if (argument == "--num-gpu-buffer-slots") {
+      result.num_gpu_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
+    } else if (argument == "--cpu-buffer-size") {
+      result.cpu_buffer_size = std::stoull(value());
+    } else if (argument == "--pinned-buffer-size") {
+      result.pinned_buffer_size = std::stoull(value());
+    } else if (argument == "--gpu-buffer-size") {
+      result.gpu_buffer_size = std::stoull(value());
     } else {
       throw std::runtime_error("unknown option: " + argument);
     }
@@ -84,6 +109,14 @@ auto parse_options(int argc, char** argv) -> options
   if (result.runs == 0) { throw std::runtime_error("--runs must be positive"); }
   if (result.k == 0) { throw std::runtime_error("--k must be positive"); }
   if (result.itopk < result.k) { throw std::runtime_error("--itopk must be at least --k"); }
+  if (result.num_workers == 0 || result.num_cpu_buffer_slots == 0 ||
+      result.num_pinned_buffer_slots == 0 || result.num_gpu_buffer_slots == 0) {
+    throw std::runtime_error("worker and buffer slot counts must be positive");
+  }
+  if (result.cpu_buffer_size == 0 || result.pinned_buffer_size == 0 ||
+      result.gpu_buffer_size == 0) {
+    throw std::runtime_error("buffer sizes must be positive");
+  }
   if (result.min_recall < 0.0 || result.min_recall > 1.0) {
     throw std::runtime_error("--min-recall must be between 0 and 1");
   }
@@ -222,6 +255,11 @@ auto main(int argc, char** argv) -> int
               << "shape:   " << host.rows << " x " << host.cols << '\n'
               << "degree:  " << degree << '\n'
               << "runs:    " << cli.runs << '\n'
+              << "pipeline: workers=" << cli.num_workers
+              << ", slots(cpu/pinned/gpu)=" << cli.num_cpu_buffer_slots << "/"
+              << cli.num_pinned_buffer_slots << "/" << cli.num_gpu_buffer_slots
+              << ", bytes(cpu/pinned/gpu)=" << cli.cpu_buffer_size << "/"
+              << cli.pinned_buffer_size << "/" << cli.gpu_buffer_size << '\n'
               << "validation: recall@" << cli.k << " >= " << cli.min_recall
               << " at itopk " << cli.itopk << '\n';
 
@@ -244,6 +282,13 @@ auto main(int argc, char** argv) -> int
     gpipnn::index_params params;
     params.graph_degree  = degree;
     params.max_candidates = std::max<uint32_t>(params.max_candidates, degree);
+    params.num_workers = cli.num_workers;
+    params.num_cpu_buffer_slots = cli.num_cpu_buffer_slots;
+    params.num_pinned_buffer_slots = cli.num_pinned_buffer_slots;
+    params.num_gpu_buffer_slots = cli.num_gpu_buffer_slots;
+    params.cpu_buffer_size = cli.cpu_buffer_size;
+    params.pinned_buffer_size = cli.pinned_buffer_size;
+    params.gpu_buffer_size = cli.gpu_buffer_size;
 
     double total_seconds = 0.0;
     for (uint32_t run = 1; run <= cli.runs; ++run) {

@@ -10,6 +10,7 @@
 #include <limits>
 #include <random>
 #include <tuple>
+#include <utility>
 
 namespace cuvs::neighbors::experimental::gpipnn {
 
@@ -183,11 +184,13 @@ TEST(AnnGpipnnFusedLeaf, MatchesBatchedPathAtEveryFusedK)
     auto out_ids   = raft::make_device_matrix<detail::id_t, int64_t>(res, kRows, k);
     auto out_dists = raft::make_device_matrix<float, int64_t>(res, kRows, k);
     auto out_slots = raft::make_device_matrix<detail::id_t, int64_t>(res, kRows, k);
-    detail::segmented_topk(res,
-                           raft::make_const_mdspan(data.view()),
-                           raft::make_const_mdspan(norms.view()),
-                           raft::make_const_mdspan(ids.view()),
-                           cand,
+    auto dataset_view = raft::make_const_mdspan(data.view());
+    auto norms_view   = raft::make_const_mdspan(norms.view());
+    auto query_ids    = raft::make_const_mdspan(ids.view());
+    detail::segmented_topk_context ctx{
+      segments, query_ids, cand, dataset_view, norms_view, k, stream};
+    detail::segmented_topk(std::move(ctx),
+                           res,
                            segments,
                            k,
                            /* exclude_self */ true,
