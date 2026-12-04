@@ -183,8 +183,8 @@ class test_cpu_job final : public cpu_job {
 public:
   test_cpu_job(compute_job_synchronizer& synchronizer,
                std::size_t dependency_id,
-               pageable_buffer::cpu_buffer_slot pageable_buffer_slot,
-               pinned_buffer::cpu_buffer_slot pinned_buffer_slot,
+               pageable_slot pageable_buffer_slot,
+               pinned_slot pinned_buffer_slot,
                cuda_event dependency_event)
     : cpu_job{synchronizer},
       dependency_id_{dependency_id},
@@ -206,8 +206,8 @@ private:
   }
 
   std::size_t dependency_id_;
-  pageable_buffer::cpu_buffer_slot pageable_buffer_slot_;
-  pinned_buffer::cpu_buffer_slot pinned_buffer_slot_;
+  pageable_slot pageable_buffer_slot_;
+  pinned_slot pinned_buffer_slot_;
   cuda_event dependency_event_;
 };
 

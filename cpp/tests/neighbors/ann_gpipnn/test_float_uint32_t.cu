@@ -187,8 +187,16 @@ TEST(AnnGpipnnFusedLeaf, MatchesBatchedPathAtEveryFusedK)
     auto dataset_view = raft::make_const_mdspan(data.view());
     auto norms_view   = raft::make_const_mdspan(norms.view());
     auto query_ids    = raft::make_const_mdspan(ids.view());
-    detail::segmented_topk_context ctx{
-      segments, query_ids, cand, dataset_view, norms_view, k, stream};
+    rmm::device_uvector<detail::segment_dev> d_segs(0, stream);
+    detail::segmented_topk_context ctx{segments,
+                                       query_ids,
+                                       cand,
+                                       dataset_view,
+                                       norms_view,
+                                       d_segs,
+                                       k,
+                                       detail::default_pinned_memory_resource(),
+                                       cuda::stream_ref{stream}};
     detail::segmented_topk(std::move(ctx),
                            res,
                            segments,

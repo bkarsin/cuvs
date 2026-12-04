@@ -58,11 +58,10 @@ void build_graph(raft::resources const& res,
 
   pageable_buffer host_buffer{static_cast<std::ptrdiff_t>(params.num_cpu_buffer_slots),
                               static_cast<std::size_t>(params.cpu_buffer_size)};
-  pinned_buffer pinned_host_buffer{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots),
-                                   static_cast<std::size_t>(params.pinned_buffer_size)};
+  pinned_buffer pinned_host_buffer{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots), res}; // TODO(sdickman): don't use a buffer, use a single pool
   gpu_buffer device_buffer{static_cast<std::ptrdiff_t>(params.num_gpu_buffer_slots),
                            static_cast<std::size_t>(params.gpu_buffer_size),
-                           gpu_alloc_stream};
+                           res};
 
   // job.synchronize() must be called after the last job is added to the queues
   compute_job_synchronizer job_synchronizer;
@@ -141,7 +140,7 @@ void build_graph(raft::resources const& res,
 
   for (auto& chunk : initial_runs) {
     gpu_queue.push_job(std::make_unique<single_stage_ball_carve>(
-      single_stage_ball_carve_context{std::move(chunk),
+      single_stage_ball_carve_context{chunk,
                                       leaders_view,
                                       config,
                                       scoring_view,

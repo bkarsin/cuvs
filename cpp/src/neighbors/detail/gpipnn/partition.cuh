@@ -411,8 +411,16 @@ inline void assign_then_sort_round(
 
     auto query_ids = raft::make_device_vector_view<const id_t, int64_t>(in.members.data(), n_rows);
     auto cand_ids = raft::make_device_vector_view<const id_t, int64_t>(leaders.data(), total_slots);
-    segmented_topk_context ctx{
-      segments, query_ids, cand_ids, dataset, norms, fanout, cuda::stream_ref{stream}};
+    rmm::device_uvector<segment_dev> d_segs(0, stream);
+    segmented_topk_context ctx{segments,
+                               query_ids,
+                               cand_ids,
+                               dataset,
+                               norms,
+                               d_segs,
+                               fanout,
+                               default_pinned_memory_resource(),
+                               cuda::stream_ref{stream}};
 
     segmented_topk(std::move(ctx),
                    res,

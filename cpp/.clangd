@@ -23,6 +23,10 @@ CompileFlags:
     - "-Wno-unknown-cuda-version"
     # Allow variadic CUDA functions
     - "-Xclang=-fcuda-allow-variadic-functions"
+    # CUDA 13.4 rejects Clang 23 in host_config.h; this affects clangd parsing only.
+    - "-D__NV_NO_HOST_COMPILER_CHECK"
+    # CCCL's PTX intrinsics used by RMM require a modern GPU target; Clang defaults to sm_52.
+    - "--cuda-gpu-arch=sm_80"
 Diagnostics:
   Suppress:
     - "variadic_device_fn"

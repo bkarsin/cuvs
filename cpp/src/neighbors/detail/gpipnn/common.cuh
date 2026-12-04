@@ -17,6 +17,7 @@
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
@@ -395,16 +396,18 @@ void radix_sort_pairs_inplace(cudaStream_t stream,
                               rmm::device_uvector<KeyT>& keys,
                               rmm::device_uvector<ValueT>& vals,
                               int64_t n,
-                              int end_bit)
+                              int end_bit,
+                              rmm::device_async_resource_ref pool_mr =
+                                rmm::mr::get_current_device_resource_ref())
 {
-  rmm::device_uvector<KeyT> keys_alt(n, stream);
-  rmm::device_uvector<ValueT> vals_alt(n, stream);
+  rmm::device_uvector<KeyT> keys_alt(n, stream, pool_mr);
+  rmm::device_uvector<ValueT> vals_alt(n, stream, pool_mr);
   cub::DoubleBuffer<KeyT> d_keys(keys.data(), keys_alt.data());
   cub::DoubleBuffer<ValueT> d_vals(vals.data(), vals_alt.data());
   size_t bytes = 0;
   RAFT_CUDA_TRY(
     cub::DeviceRadixSort::SortPairs(nullptr, bytes, d_keys, d_vals, n, 0, end_bit, stream));
-  rmm::device_uvector<char> workspace(bytes, stream);
+  rmm::device_uvector<char> workspace(bytes, stream, pool_mr);
   RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
     workspace.data(), bytes, d_keys, d_vals, n, 0, end_bit, stream));
   if (d_keys.Current() != keys.data()) { keys = std::move(keys_alt); }

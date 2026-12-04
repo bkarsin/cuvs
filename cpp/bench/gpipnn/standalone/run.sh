@@ -32,7 +32,7 @@ usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
   --cpu-buffer-size BYTES      bytes per pageable-host slot (script default: 1 GiB)
   --pinned-buffer-size BYTES   bytes per pinned-host slot (script default: 512 MiB)
   --gpu-buffer-size BYTES      bytes per device slot (script default: 8 GiB)
-  --nsys                     profile with CUDA tracing, GPU metrics, and GPU memory usage
+  --nsys                     profile with CUDA/NVTX tracing, GPU metrics, and GPU memory usage
   --nsys-output PREFIX       report prefix (default: ./gpipnn_standalone_nsys)
   --gpu-metrics-frequency HZ GPU metric sampling rate (default: 10000)
 EOF
@@ -48,7 +48,7 @@ DEFAULT_PIPELINE_ARGS=(
   --num-gpu-buffer-slots 3
   --cpu-buffer-size "$((2 ** 30))"
   --pinned-buffer-size "$((2 ** 29))"
-  --gpu-buffer-size "$((2 ** 33))"
+  --gpu-buffer-size "$((2 ** 32))"
 )
 PROGRAM_ARGS=()
 while (( $# > 0 )); do
@@ -83,8 +83,10 @@ if (( USE_NSYS == 1 )); then
     echo "nsys is unavailable; install or load Nsight Systems" >&2
     exit 2
   }
+  # OS-runtime tracing can initialize profiler TLS while a CPU worker holds the queue mutex,
+  # delaying GPU submissions and introducing artificial gaps in the pipeline.
   exec nsys profile \
-    --trace=cuda,nvtx,osrt \
+    --trace=cuda,nvtx \
     --cuda-memory-usage=true \
     --sample=none \
     --cpuctxsw=none \

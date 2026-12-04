@@ -7,7 +7,6 @@
 
 #include "common.cuh"
 #include "fused_leaf_topk.cuh"
-#include "out_of_core/buffers.cuh"
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/logger.hpp>
@@ -21,6 +20,7 @@
 #include <raft/util/warp_primitives.cuh>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <algorithm>
 #include <optional>
@@ -29,6 +29,11 @@
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
+inline auto default_pinned_memory_resource() -> rmm::device_async_resource_ref
+{
+  static rmm::mr::pinned_host_memory_resource resource;
+  return resource;
+}
 /**
  * Gathers rows named by `ids` into a padded slab of `n_seg * pad` rows. Rows past a segment's
  * true count are zero-filled so the GEMM produces finite garbage that selection masks.
@@ -504,16 +509,13 @@ inline auto plan_batches(const std::vector<segment>& segments,
 struct segmented_topk_context {
   batch_plan batched;
   fused_plan fused;
+  std::vector<segment_dev> h_segs;
+  rmm::device_uvector<segment_dev>& d_segs;
 
   raft::device_vector_view<const id_t, int64_t> query_ids;
   raft::device_vector_view<const id_t, int64_t> cand_ids;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
   raft::device_vector_view<const float, int64_t> norms;
-
-  std::optional<std::vector<segment_dev>> owned_h_segs; // TODO(sdickman): allocation is small, so in future use pool memory resource
-  std::optional<rmm::device_uvector<segment_dev>> owned_d_segs;
-  segment_dev* h_segs{nullptr};
-  segment_dev* d_segs{nullptr};
 
   bool self_join;
   const int64_t k;
@@ -523,31 +525,16 @@ struct segmented_topk_context {
                                   raft::device_vector_view<const id_t, int64_t> cand_ids,
                                   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
                                   raft::device_vector_view<const float, int64_t> norms,
+                                  rmm::device_uvector<segment_dev>& d_segs,
                                   const int64_t k,
-                                  cuda::stream_ref stream)
-    : query_ids(query_ids), cand_ids(cand_ids), dataset(dataset), norms(norms), k(k)
-  {
-    init_host_ctx(segments);
-    init_d_segs(segments, stream);
-  }
-
-  segmented_topk_context(const std::vector<segment>& segments,
-                         raft::device_vector_view<const id_t, int64_t> query_ids,
-                         raft::device_vector_view<const id_t, int64_t> cand_ids,
-                         raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-                         raft::device_vector_view<const float, int64_t> norms,
-                         const int64_t k,
-                         cuda::stream_ref stream,
-                         pinned_buffer::cpu_buffer_slot& pinned_buffer_slot,
-                         gpu_buffer::gpu_buffer_slot& gpu_buffer_slot)
-    : query_ids(query_ids), cand_ids(cand_ids), dataset(dataset), norms(norms), k(k)
-  {
-    init_host_ctx(segments);
-    init_d_segs(segments, stream, pinned_buffer_slot, gpu_buffer_slot);
-  }
-
- private:
-  void init_host_ctx(const std::vector<segment>& segments)
+                                  rmm::device_async_resource_ref pinned_mr,
+                                  cuda::stream_ref h2d_stream)
+    : d_segs(d_segs),
+      query_ids(query_ids),
+      cand_ids(cand_ids),
+      dataset(dataset),
+      norms(norms),
+      k(k)
   {
     RAFT_EXPECTS(cand_ids.extent(0) < static_cast<int64_t>(kInvalidId),
                  "gpipnn: too many candidate slots to address with a 32-bit id");
@@ -580,47 +567,24 @@ struct segmented_topk_context {
     fused = plan_fused_segments(dataset.data_handle(), dim, k, same_ids, segments);
 
     batched = plan_batches(segments, std::move(fused.batched), dim, self_join);
-  }
 
-  void populate_h_segs(const std::vector<segment>& segments)
-  {
     // Every batch's descriptors are a contiguous window of the size-sorted order, so the whole
     // array goes up in one transfer and each batch is handed a pointer into it.
-    for (size_t i = 0; i < batched.order.size(); ++i) {
-      h_segs[i] = to_device(segments[batched.order[i]]);
-    }
-  }
-
-  void init_d_segs(const std::vector<segment>& segments, cuda::stream_ref stream)
-  {
-    owned_h_segs.emplace(batched.order.size());
-    h_segs = owned_h_segs->data();
-    populate_h_segs(segments);
-    owned_d_segs.emplace(batched.order.size(), stream);
-    d_segs = owned_d_segs->data();
     if (!batched.order.empty()) {
-      raft::update_device(d_segs, h_segs, batched.order.size(), stream);
-    }
-  }
-
-  void init_d_segs(const std::vector<segment>& segments,
-                   cuda::stream_ref stream,
-                   pinned_buffer::cpu_buffer_slot& pinned_buffer_slot,
-                   gpu_buffer::gpu_buffer_slot& gpu_buffer_slot)
-  {
-    h_segs = static_cast<segment_dev*>(
-      pinned_buffer_slot.allocate(
-        batched.order.size() * sizeof(segment_dev), alignof(segment_dev)));
-    populate_h_segs(segments);
-    d_segs = static_cast<segment_dev*>(
-      gpu_buffer_slot.allocate(
-        batched.order.size() * sizeof(segment_dev), alignof(segment_dev)));
-    if (!batched.order.empty()) {
-      raft::update_device(d_segs, h_segs, batched.order.size(), stream);
+      h_segs.resize(batched.order.size());
+      for (size_t i = 0; i < batched.order.size(); ++i) {
+        h_segs[i] = to_device(segments[batched.order[i]]);
+      }
+      rmm::device_uvector<segment_dev> h_segs_buffer{
+        h_segs.size(), h2d_stream, pinned_mr};
+      raft::copy(h_segs_buffer.data(), h_segs.data(), h_segs.size(), h2d_stream);
+      d_segs.resize(h_segs.size(), h2d_stream);
+      raft::update_device(d_segs.data(), h_segs_buffer.data(), h_segs.size(), h2d_stream);
     }
   }
 };
 
+// TODO(sdickman): update docs
 /**
  * For every query row in every segment, finds the `k` nearest candidates within that row's own
  * segment.
@@ -641,9 +605,10 @@ struct segmented_topk_context {
  * @param[out] out_cand_slots optional [total_queries, k] position of the selected candidate
  *             within `cand_ids`. Two segments can name the same point as a candidate, so this
  *             is what distinguishes "leader X of bucket A" from "leader X of bucket B".
+ * @param[in] pool_mr memory resource for temporary device allocations
  */
 inline void segmented_topk(
-  segmented_topk_context ctx,
+  segmented_topk_context&& ctx,
   raft::resources const& res,
   const std::vector<segment>& segments,
   int64_t k,
@@ -651,7 +616,8 @@ inline void segmented_topk(
   raft::device_matrix_view<id_t, int64_t, raft::row_major> out_ids,
   std::optional<raft::device_matrix_view<float, int64_t, raft::row_major>> out_dists,
   std::optional<raft::device_matrix_view<id_t, int64_t, raft::row_major>> out_cand_slots =
-    std::nullopt)
+    std::nullopt,
+  rmm::device_async_resource_ref pool_mr = rmm::mr::get_current_device_resource_ref())
 {
   if (segments.empty()) { return; }
   const int64_t dim = ctx.dataset.extent(1);
@@ -675,9 +641,9 @@ inline void segmented_topk(
   }
   if (ctx.batched.order.empty()) { return; }
 
-  rmm::device_uvector<half> query_slab(ctx.batched.query_slab, stream);
-  rmm::device_uvector<half> cand_slab(ctx.batched.cand_slab, stream);
-  rmm::device_uvector<float> dots(ctx.batched.dots, stream);
+  rmm::device_uvector<half> query_slab(ctx.batched.query_slab, stream, pool_mr);
+  rmm::device_uvector<half> cand_slab(ctx.batched.cand_slab, stream, pool_mr);
+  rmm::device_uvector<float> dots(ctx.batched.dots, stream, pool_mr);
 
   // Every batch scores into the same allocation, so one window covers the whole loop.
   const persisting_l2_window dots_window(
@@ -688,7 +654,7 @@ inline void segmented_topk(
     const int64_t cand_pad   = b.cand_pad;
     const int64_t nb         = static_cast<int64_t>(b.end - b.begin);
     const int64_t rows       = nb * query_pad;
-    const segment_dev* b_seg = ctx.d_segs + b.begin;
+    const segment_dev* b_seg = ctx.d_segs.data() + b.begin;
     launch_gather_padded(ctx.dataset.data_handle(),
                          ctx.query_ids.data_handle(),
                          b_seg,

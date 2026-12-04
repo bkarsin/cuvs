@@ -138,8 +138,16 @@ inline auto leaf_pick_range(raft::resources const& res,
 
   const id_t* members = leaves.members.data() + base;
   auto members_view   = raft::make_device_vector_view<const id_t, int64_t>(members, n_members);
-  segmented_topk_context ctx{
-    segments, members_view, members_view, dataset, norms, k, cuda::stream_ref{stream}};
+  rmm::device_uvector<segment_dev> d_segs(0, stream);
+  segmented_topk_context ctx{segments,
+                             members_view,
+                             members_view,
+                             dataset,
+                             norms,
+                             d_segs,
+                             k,
+                             default_pinned_memory_resource(),
+                             cuda::stream_ref{stream}};
   segmented_topk(std::move(ctx),
                  res,
                  segments,

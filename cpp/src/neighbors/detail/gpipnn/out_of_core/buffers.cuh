@@ -9,10 +9,15 @@
 
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
+#include <raft/core/resource/pinned_memory_resource.hpp>
+#include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -21,8 +26,20 @@
 #include <mutex>
 #include <semaphore>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <raft/core/resource/custom_resource.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <rmm/device_uvector.hpp>
+#include <rmm/mr/cuda_async_view_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
+#include <raft/core/resource/custom_resource.hpp>
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+#include <limits>  
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
@@ -47,123 +64,51 @@ public:
 
   virtual ~buffer_slot() = default;
 
-  [[nodiscard]] virtual auto data() noexcept -> void*                  = 0;
-  [[nodiscard]] virtual auto size() const noexcept -> std::size_t      = 0;
   [[nodiscard]] virtual auto to_string() const noexcept -> const char* = 0;
-
-  [[nodiscard]] auto allocate(std::size_t reservation_size, std::size_t alignment) -> void*
-  {
-    const auto aligned_offset = (unallocated_offset_ + alignment - 1) & ~(alignment - 1);
-    const auto buffer_size    = size();
-    RAFT_EXPECTS(aligned_offset <= buffer_size &&
-                   reservation_size <= buffer_size - aligned_offset,
-                 "gpipnn: %s buffer slot is too small",
-                 to_string());
-    auto* result = static_cast<std::byte*>(data()) + aligned_offset;
-    unallocated_offset_ = aligned_offset + reservation_size;
-    return result;
-  }
-
-  void reset_allocations() noexcept { unallocated_offset_ = 0; }
 
 protected:
   buffer_slot() = default;
   buffer_slot(buffer_slot&&) noexcept = default;
-
-private:
-  std::size_t unallocated_offset_{0};
 };
 
+// TODO(sdickman) clean this up mayybe via some nice header includes
+template<typename Slot>
+class cpu_buffer_slot;
+
+class pageable_slot;
+class pinned_slot;
+
 // A buffer slot or call to get_slot outliving the cpu buffer is undefined behavior.
-template <bool Pinned>
+template<typename Slot>
 class cpu_buffer {
+friend class cpu_buffer_slot<Slot>;
+
 public:
   cpu_buffer(const cpu_buffer&) = delete;
   auto operator=(const cpu_buffer&) -> cpu_buffer& = delete;
 
-  class cpu_buffer_slot final : public buffer_slot {
-    friend class cpu_buffer;
-
-  public:
-    cpu_buffer_slot(const cpu_buffer_slot&) = delete;
-    auto operator=(const cpu_buffer_slot&) -> cpu_buffer_slot& = delete;
-
-    cpu_buffer_slot(cpu_buffer_slot&& other) noexcept
-      : buffer_slot{std::move(other)},
-        cpu_buffer_(other.cpu_buffer_),
-        data_(std::move(other.data_)),
-        size_(other.size_),
-        leased_(std::exchange(other.leased_, false))
-    {
-    }
-    auto operator=(cpu_buffer_slot&&) -> cpu_buffer_slot& = delete;
-
-    ~cpu_buffer_slot() override
-    {
-      if (!leased_) { return; }
-      leased_ = false;
-      {
-        std::scoped_lock lock(cpu_buffer_->buffer_mtx_);
-        cpu_buffer_->available_slots_.push_back(std::move(*this));
-      }
-      cpu_buffer_->num_available_slots_.release();
-    }
-
-    [[nodiscard]] auto data() noexcept -> void* override { return data_.get(); }
-    [[nodiscard]] auto size() const noexcept -> std::size_t override { return size_; }
-    [[nodiscard]] auto to_string() const noexcept -> const char* override
-    {
-      return Pinned ? "pinned CPU" : "pageable CPU";
-    }
-
-  private:
-    struct data_deleter {
-      rmm::mr::pinned_host_memory_resource* memory_resource;
-      std::size_t size;
-
-      void operator()(uint8_t* data) const noexcept
-      {
-        if constexpr (Pinned) {
-          memory_resource->deallocate_sync(data, size);
-        } else {
-          delete[] data;
-        }
-      }
-    };
-
-    explicit cpu_buffer_slot(cpu_buffer* buffer, std::size_t buffer_size)
-      : cpu_buffer_(buffer),
-        data_{nullptr,
-              data_deleter{.memory_resource =
-                             Pinned ? &buffer->pinned_memory_resource_ : nullptr,
-                           .size = buffer_size}},
-        size_(buffer_size)
-    {
-      if constexpr (Pinned) {
-        data_.reset(
-          static_cast<uint8_t*>(buffer->pinned_memory_resource_.allocate_sync(buffer_size)));
-      } else {
-        data_.reset(new uint8_t[buffer_size]);
-      }
-    }
-
-    cpu_buffer* const cpu_buffer_;
-    std::unique_ptr<uint8_t[], data_deleter> data_;
-    const std::size_t size_;
-    bool leased_{false};
-  };
-
-  explicit cpu_buffer(const std::ptrdiff_t num_slots, const std::size_t buffer_size)
+  explicit cpu_buffer(const std::ptrdiff_t num_slots, std::size_t buffer_size)
+    requires(std::is_same_v<Slot, pageable_slot>)
     : num_available_slots_{validate_num_slots(num_slots)}
   {
     RAFT_EXPECTS(buffer_size > 0, "cpu_buffer slot size must be at least one byte");
     available_slots_.reserve(static_cast<std::size_t>(num_slots));
     for (std::ptrdiff_t slot = 0; slot < num_slots; ++slot) {
-      available_slots_.push_back(cpu_buffer_slot{this, buffer_size});
+      available_slots_.push_back(Slot{this, buffer_size});
+    }
+  }
+  
+  explicit cpu_buffer(const std::ptrdiff_t num_slots, raft::resources const& res)
+  requires(std::is_same_v<Slot, pinned_slot>)
+    : num_available_slots_{validate_num_slots(num_slots)}
+  {
+    available_slots_.reserve(static_cast<std::size_t>(num_slots));
+    for (std::ptrdiff_t slot = 0; slot < num_slots; ++slot) {
+      available_slots_.push_back(Slot{this, res});
     }
   }
 
-  [[nodiscard]] auto get_slot() -> cpu_buffer_slot
+  [[nodiscard]] auto get_slot() -> Slot
   {
     num_available_slots_.acquire();
     std::scoped_lock lock(buffer_mtx_);
@@ -174,7 +119,7 @@ public:
     return slot;
   }
 
-private:
+protected:
   static auto validate_num_slots(std::ptrdiff_t num_slots) -> std::ptrdiff_t
   {
     RAFT_EXPECTS(num_slots > 0, "cpu_buffer requires at least one slot");
@@ -184,13 +129,186 @@ private:
   }
 
   rmm::mr::pinned_host_memory_resource pinned_memory_resource_;
-  std::vector<cpu_buffer_slot> available_slots_;
+  std::vector<Slot> available_slots_;
   std::counting_semaphore<> num_available_slots_;
   std::mutex buffer_mtx_;
 };
 
-using pageable_buffer = cpu_buffer<false>;
-using pinned_buffer   = cpu_buffer<true>;
+template<typename Derived>
+class cpu_buffer_slot : public buffer_slot {
+  friend class cpu_buffer<Derived>;
+
+public:
+  cpu_buffer_slot(const cpu_buffer_slot&) = delete;
+  auto operator=(const cpu_buffer_slot&) -> cpu_buffer_slot& = delete;
+
+  cpu_buffer_slot(cpu_buffer_slot&& other) noexcept
+    : buffer_slot{std::move(other)},
+      cpu_buffer_(other.cpu_buffer_),
+      leased_(std::exchange(other.leased_, false))
+  {
+  }
+  auto operator=(cpu_buffer_slot&&) -> cpu_buffer_slot& = delete;
+
+  virtual void reset_allocations() noexcept {}; // TODO(sdickman): default does nothing, make cleaner
+
+protected:
+  void return_to_buffer(Derived&& slot) noexcept
+  {
+    if (!leased_) return;
+    leased_ = false;
+    {
+      std::scoped_lock lock(cpu_buffer_->buffer_mtx_);
+      cpu_buffer_->available_slots_.push_back(std::move(slot));
+    }
+    cpu_buffer_->num_available_slots_.release();
+  }
+
+  explicit cpu_buffer_slot(cpu_buffer<Derived>* buffer)
+    : cpu_buffer_(buffer)
+  {
+  }
+
+  cpu_buffer<Derived>* const cpu_buffer_;
+  bool leased_{false};
+};
+
+// Only for CUDA 13
+// TODO(sdickman): add error handling
+struct pinned_pool {
+  cudaMemPool_t handle{};
+
+  pinned_pool()
+  {
+    cudaMemPoolProps props{};
+    props.allocType     = cudaMemAllocationTypePinned;
+    props.location.type = cudaMemLocationTypeHost;
+
+    cudaMemPoolCreate(&handle, &props);
+    uint64_t threshold = std::numeric_limits<uint64_t>::max(); // Retains memory to avoid freeing
+    cudaMemPoolSetAttribute(handle, cudaMemPoolAttrReleaseThreshold, &threshold);
+  }
+
+  ~pinned_pool() noexcept
+  {
+    (void)cudaMemPoolDestroy(handle);
+  }
+
+  pinned_pool(pinned_pool const&) = delete;
+  auto operator=(pinned_pool const&) -> pinned_pool& = delete;
+};
+
+// Store both the pool owner and its RMM adapter in raft::resources.
+struct pinned_vector_resource {
+  pinned_pool pool;
+  rmm::mr::cuda_async_view_memory_resource mr{pool.handle};
+
+  pinned_vector_resource()
+  {
+    // Make the host pool accessible to the current GPU.
+    int device;
+    cudaGetDevice(&device);
+
+    cudaMemAccessDesc access{};
+    access.location.type = cudaMemLocationTypeDevice;
+    access.location.id   = device;
+    access.flags         = cudaMemAccessFlagsProtReadWrite;
+
+    cudaMemPoolSetAccess(pool.handle, &access, 1);
+  }
+};
+
+class pinned_slot final : public cpu_buffer_slot<pinned_slot> {
+friend class cpu_buffer<pinned_slot>;
+  public:
+  pinned_slot(pinned_slot&& other) noexcept
+    : cpu_buffer_slot<pinned_slot>{std::move(other)},
+    pinned_state_{other.pinned_state_}
+  {
+  }
+
+  // TODO(sdickman): make this a cleaner solution
+  ~pinned_slot() override { return_to_buffer(std::move(*this)); }
+
+  [[nodiscard]] auto to_string() const noexcept -> const char* override
+  {
+    return "pinned CPU";
+  }
+
+  [[nodiscard]] auto resource_ref() -> rmm::device_async_resource_ref { return pinned_state_->mr; }
+
+private:
+
+  explicit pinned_slot(cpu_buffer<pinned_slot>* buffer, 
+    raft::resources const& res) 
+    : cpu_buffer_slot<pinned_slot>(buffer), pinned_state_{ raft::resource::get_custom_resource<pinned_vector_resource>(res) }
+  {
+  }
+
+  pinned_vector_resource* pinned_state_;
+};
+
+class pageable_slot final : public cpu_buffer_slot<pageable_slot> {
+friend class cpu_buffer<pageable_slot>;
+  public: 
+    pageable_slot(pageable_slot&& other) noexcept
+      : cpu_buffer_slot{std::move(other)},
+        data_(std::move(other.data_)),
+        size_(other.size_)
+      {
+      }
+
+    // TODO(sdickman): make this a cleaner solution
+    ~pageable_slot() override { return_to_buffer(std::move(*this)); }
+
+    [[nodiscard]] auto data() noexcept -> void* { return data_.get(); }
+    [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
+    [[nodiscard]] auto to_string() const noexcept -> const char* override
+    {
+      return "pageable CPU";
+    }
+
+    [[nodiscard]] auto allocate(std::size_t reservation_size, std::size_t alignment) -> void*
+    {
+      const auto aligned_offset = (unallocated_offset_ + alignment - 1) & ~(alignment - 1);
+      const auto buffer_size    = size();
+      RAFT_EXPECTS(aligned_offset <= buffer_size &&
+                    reservation_size <= buffer_size - aligned_offset,
+                  "gpipnn: %s buffer slot is too small",
+                  to_string());
+      auto* result = static_cast<std::byte*>(data()) + aligned_offset;
+      unallocated_offset_ = aligned_offset + reservation_size;
+      return result;
+    }
+
+    void reset_allocations() noexcept override { unallocated_offset_ = 0; }  
+
+  private:
+    explicit pageable_slot(cpu_buffer<pageable_slot>* buffer, std::size_t buffer_size) 
+      : cpu_buffer_slot(buffer), size_(buffer_size)
+    {
+      data_.reset(new uint8_t[buffer_size]);
+    }
+
+  struct data_deleter {
+    rmm::mr::pinned_host_memory_resource* memory_resource;
+    std::size_t size;
+
+    void operator()(uint8_t* data) const noexcept
+    {
+        delete[] data;
+    }
+  };
+  
+  std::unique_ptr<uint8_t[], data_deleter> data_;
+  const std::size_t size_;
+  std::size_t unallocated_offset_{0};
+  };
+
+
+// using pageable_buffer = cpu_buffer<false>;
+using pinned_buffer  = cpu_buffer<pinned_slot>;
+using pageable_buffer = cpu_buffer<pageable_slot>;
 
 // Device memory buffer for one GPU worker. The slot count bounds CUDA pipeline parallelism.
 class gpu_buffer {
@@ -206,7 +324,7 @@ public:
     auto operator=(const gpu_buffer_slot&) -> gpu_buffer_slot& = delete;
     gpu_buffer_slot(gpu_buffer_slot&& other) noexcept
       : buffer_slot{std::move(other)},
-        data_{std::move(other.data_)},
+        pool_{std::move(other.pool_)},
         event_{std::move(other.event_)}
     {
     }
@@ -214,8 +332,6 @@ public:
 
     ~gpu_buffer_slot() override = default;
 
-    [[nodiscard]] auto data() noexcept -> void* override { return data_.data(); }
-    [[nodiscard]] auto size() const noexcept -> std::size_t override { return data_.size(); }
     [[nodiscard]] auto to_string() const noexcept -> const char* override { return "GPU"; }
 
     void event_record(cuda::stream_ref stream)
@@ -223,25 +339,33 @@ public:
       RAFT_CUDA_TRY(cudaEventRecord(event_.value(), stream.get()));
     }
 
+    [[nodiscard]] auto resource_ref() -> rmm::device_async_resource_ref { return pool_; }
+
   private:
-    gpu_buffer_slot(std::size_t buffer_size, cuda::stream_ref allocation_stream)
-      : data_{buffer_size, allocation_stream}
+    gpu_buffer_slot(std::size_t buffer_size, raft::resources const& res)
+      : pool_{
+        cuda::mr::any_resource<cuda::mr::device_accessible>{
+          raft::resource::get_workspace_resource_ref(res)},
+        buffer_size,
+        buffer_size
+      }
     {
-      RAFT_CUDA_TRY(cudaEventRecord(event_.value(), allocation_stream.get()));
+      auto const stream = raft::resource::get_cuda_stream(res).get();
+      RAFT_CUDA_TRY(cudaEventRecord(event_.value(), stream));
     }
 
-    rmm::device_buffer data_;
+    rmm::mr::pool_memory_resource pool_; // TODO(sdickman): don't limit size, allow to grow and oom (ALSO do we need a separate pool per job?)
     cuda_event event_;
   };
 
   gpu_buffer(const std::ptrdiff_t num_slots,
              const std::size_t buffer_size,
-             cuda::stream_ref allocation_stream)
+             raft::resources const& res)
   {
     RAFT_EXPECTS(num_slots > 0, "gpu_buffer requires at least one slot");
     slots_.reserve(static_cast<std::size_t>(num_slots));
     for (std::ptrdiff_t slot = 0; slot < num_slots; ++slot) {
-      slots_.push_back(gpu_buffer_slot{buffer_size, allocation_stream});
+      slots_.push_back(gpu_buffer_slot{buffer_size, res});
     }
   }
 
@@ -258,7 +382,6 @@ public:
     auto& slot = slots_[curr_slot_];
     RAFT_CUDA_TRY(
       cudaStreamWaitEvent(stream.get(), slot.event_.value(), cudaEventWaitDefault));
-    slot.reset_allocations();
     curr_slot_ = (curr_slot_ + 1) % slots_.size();
     return slot;
   }
