@@ -37,6 +37,9 @@ namespace cuvs::neighbors::vamana {
  * - Compute the reverse edges for all edges from the newly inserted node.
  * - Combine reverse edges with existing edge lists and perform RobustPrune as needed.
  *
+ * Setting `index_params::graph_build_params` to `graph_build_params::gpipnn_params` builds the
+ * graph with GPiPNN instead of insertion; the dataset must then be device-resident.
+ *
  * Currently only build and serialize (write to graph) is supported in cuVS. The format
  * of the serialized graph matches the DiskANN format, so search can be done with other
  * CPU DiskANN libraries as needed.

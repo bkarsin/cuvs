@@ -396,6 +396,8 @@ raft::device_matrix_view<const float, int64_t, raft::row_major> dataset)
 
 The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
 
+Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
+
 The following distance metrics are supported:
 
 - L2
@@ -426,6 +428,8 @@ raft::host_matrix_view<const float, int64_t, raft::row_major> dataset)
 ```
 
 The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
+
+Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
 
 The following distance metrics are supported:
 
@@ -458,6 +462,8 @@ raft::device_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
 
 The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
 
+Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
+
 The following distance metrics are supported:
 
 - L2
@@ -488,6 +494,8 @@ raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
 ```
 
 The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
+
+Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
 
 The following distance metrics are supported:
 
@@ -520,6 +528,8 @@ raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> dataset)
 
 The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
 
+Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
+
 The following distance metrics are supported:
 
 - L2
@@ -550,6 +560,8 @@ raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset)
 ```
 
 The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
+
+Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
 
 The following distance metrics are supported:
 

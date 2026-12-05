@@ -7,6 +7,7 @@
 
 #include "../../../sparse/neighbors/cross_component_nn.cuh"
 #include "../../detail/ann_utils.cuh"
+#include "../gpipnn/reconcile_params.hpp"
 #include "greedy_search.cuh"
 #include "robust_prune.cuh"
 #include "vamana_structs.cuh"
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <type_traits>
 
 #include <cuvs/distance/distance.hpp>
@@ -588,6 +590,33 @@ void batched_insert_vamana(
   RAFT_CHECK_CUDA(stream.get());
 }
 
+/** Warns about Vamana insertion parameters that were changed from their defaults but that a
+ * GPiPNN build does not read. */
+inline void warn_ignored_insertion_params(const index_params& params)
+{
+  const index_params defaults{};
+  std::string ignored;
+  auto note = [&ignored](bool changed, const char* name) {
+    if (!changed) { return; }
+    if (!ignored.empty()) { ignored += ", "; }
+    ignored += name;
+  };
+  note(params.visited_size != defaults.visited_size, "visited_size");
+  note(params.vamana_iters != defaults.vamana_iters, "vamana_iters");
+  note(params.alpha != defaults.alpha, "alpha");
+  note(params.max_fraction != defaults.max_fraction, "max_fraction");
+  note(params.batch_base != defaults.batch_base, "batch_base");
+  note(params.queue_size != defaults.queue_size, "queue_size");
+  note(params.reverse_batchsize != defaults.reverse_batchsize, "reverse_batchsize");
+  if (!ignored.empty()) {
+    RAFT_LOG_WARN(
+      "Vamana insertion parameters are ignored by the GPiPNN graph build, but these were changed "
+      "from their defaults: %s. Set GPiPNN's own parameters (including its alpha) in "
+      "graph_build_params instead.",
+      ignored.c_str());
+  }
+}
+
 /********************************************************************************************
  * Build the graph with GPiPNN instead of Vamana insertion
  * Pre - dataset contains the vector data in device memory
@@ -604,32 +633,8 @@ auto gpipnn_build_graph(raft::resources const& res,
 
   RAFT_LOG_INFO("Creating Vamana graph using GPiPNN");
 
-  if (gpipnn_params.graph_degree != graph_degree) {
-    RAFT_LOG_WARN(
-      "Graph degree (%u) for gpipnn needs to match vamana graph degree (%u), aligning gpipnn "
-      "graph_degree.",
-      gpipnn_params.graph_degree,
-      graph_degree);
-    gpipnn_params.graph_degree = graph_degree;
-  }
-  // 2 * graph_degree is the recommended reservoir, but it has to stay inside the capacity
-  // gpipnn can stage in shared memory, so a large degree gets the ceiling instead.
-  const uint32_t recommended_candidates =
-    std::min(2 * gpipnn_params.graph_degree, cuvs::neighbors::experimental::gpipnn::kMaxCandidates);
-  if (gpipnn_params.max_candidates < gpipnn_params.graph_degree) {
-    RAFT_LOG_WARN(
-      "max_candidates (%u) for gpipnn must be at least graph_degree (%u), raising it to %u.",
-      gpipnn_params.max_candidates,
-      gpipnn_params.graph_degree,
-      recommended_candidates);
-    gpipnn_params.max_candidates = recommended_candidates;
-  } else if (gpipnn_params.max_candidates < recommended_candidates) {
-    RAFT_LOG_WARN(
-      "max_candidates (%u) for gpipnn is below the recommended %u (2 * graph_degree), which "
-      "weakens edge pruning and may reduce recall.",
-      gpipnn_params.max_candidates,
-      recommended_candidates);
-  }
+  gpipnn_params = cuvs::neighbors::experimental::gpipnn::detail::reconcile_index_params(
+    gpipnn_params, graph_degree, "vamana");
   // L2SqrtExpanded orders neighbours identically to L2Expanded, which is what gpipnn supports.
   gpipnn_params.metric = cuvs::distance::DistanceType::L2Expanded;
 
@@ -665,7 +670,9 @@ index<T, IdxT> build(
     use_gpipnn = false;
   }
 
-  if (!use_gpipnn) {
+  if (use_gpipnn) {
+    warn_ignored_insertion_params(params);
+  } else {
     const int* deg_size = std::find(std::begin(DEGREE_SIZES), std::end(DEGREE_SIZES), graph_degree);
     RAFT_EXPECTS(deg_size != std::end(DEGREE_SIZES),
                  "Provided graph_degree not currently supported");

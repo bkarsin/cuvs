@@ -7,6 +7,7 @@
 #include "../../../core/nvtx.hpp"
 #include "../../../util/kvikio_io.hpp"
 #include "../../ivf_pq/ivf_pq_fp16_overflow.cuh"
+#include "../gpipnn/reconcile_params.hpp"
 #include "cagra_ace.cuh"
 #include "cagra_search.cuh"
 #include "graph_core.cuh"
@@ -1023,34 +1024,8 @@ auto gpipnn_build_graph(raft::resources const& res,
 
   RAFT_LOG_INFO("Creating graph index using GPiPNN");
 
-  if (gpipnn_params.graph_degree != graph_degree) {
-    RAFT_LOG_WARN(
-      "Graph degree (%u) for gpipnn needs to match cagra graph degree (%u), aligning gpipnn "
-      "graph_degree.",
-      gpipnn_params.graph_degree,
-      graph_degree);
-    gpipnn_params.graph_degree = graph_degree;
-  }
-  // 2 * graph_degree is the recommended reservoir, but it has to stay inside the capacity
-  // gpipnn can stage in shared memory, so a large CAGRA degree gets the ceiling instead.
-  const uint32_t recommended_candidates =
-    std::min(2 * gpipnn_params.graph_degree, cuvs::neighbors::experimental::gpipnn::kMaxCandidates);
-  if (gpipnn_params.max_candidates < gpipnn_params.graph_degree) {
-    RAFT_LOG_WARN(
-      "max_candidates (%u) for gpipnn must be at least graph_degree (%u), raising it to %u.",
-      gpipnn_params.max_candidates,
-      gpipnn_params.graph_degree,
-      recommended_candidates);
-    gpipnn_params.max_candidates = recommended_candidates;
-  } else if (gpipnn_params.max_candidates < recommended_candidates) {
-    // Honoured as given: a smaller reservoir is a valid speed/quality trade, just a weaker one,
-    // since direct edge pruning has fewer candidates to choose diverse neighbours from.
-    RAFT_LOG_WARN(
-      "max_candidates (%u) for gpipnn is below the recommended %u (2 * graph_degree), which "
-      "weakens edge pruning and may reduce recall.",
-      gpipnn_params.max_candidates,
-      recommended_candidates);
-  }
+  gpipnn_params = cuvs::neighbors::experimental::gpipnn::detail::reconcile_index_params(
+    gpipnn_params, graph_degree, "cagra");
   if (params.guarantee_connectivity) {
     RAFT_LOG_WARN("guarantee_connectivity is not supported with gpipnn graph build.");
   }

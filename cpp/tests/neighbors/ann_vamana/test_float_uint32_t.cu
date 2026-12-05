@@ -53,6 +53,23 @@ TEST(AnnVamanaGpipnn, VamanaGraphDegreeTakesPrecedence)
   CheckGpipnnGraph(res, index, AnnVamanaGpipnnInputs{1000, 16, 32});
 }
 
+TEST(AnnVamanaGpipnn, IgnoresInsertionParams)
+{
+  if (!cuvs::neighbors::experimental::gpipnn::is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  auto dataset = make_gpipnn_dataset(res, 1000, 16);
+
+  // Both values fail Vamana insertion's validation; GPiPNN only warns that they are ignored.
+  vamana::index_params params;
+  params.graph_degree       = 32;
+  params.visited_size       = 16;
+  params.vamana_iters       = 0.5;
+  params.graph_build_params = graph_build_params::gpipnn_params{};
+
+  auto index = vamana::build(res, params, raft::make_const_mdspan(dataset.view()));
+  CheckGpipnnGraph(res, index, AnnVamanaGpipnnInputs{1000, 16, 32});
+}
+
 typedef AnnVamanaTest<float, float, std::uint32_t> AnnVamanaTestF_U32;
 TEST_P(AnnVamanaTestF_U32, AnnVamana) { this->testVamana(); }
 
