@@ -394,9 +394,11 @@ raft::device_matrix_view<const float, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::vamana::index<float, uint32_t>;
 ```
 
-The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
+The build uses the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively inserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
 
 Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
+
+Overloads exist for `float`, `half`, `int8_t` and `uint8_t` datasets in device or host memory.
 
 The following distance metrics are supported:
 
@@ -408,7 +410,7 @@ Usage example:
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | a matrix view (device) to a row-major matrix [n_rows, dim] |
 
@@ -418,7 +420,7 @@ Usage example:
 
 **Additional overload:** `neighbors::vamana::build`
 
-Build the index from the dataset for efficient DiskANN search.
+Build from a host dataset (`float`).
 
 ```cpp
 auto build(raft::resources const& res,
@@ -427,21 +429,11 @@ raft::host_matrix_view<const float, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::vamana::index<float, uint32_t>;
 ```
 
-The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
-
-Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
-
-The following distance metrics are supported:
-
-- L2
-
-Usage example:
-
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
 | `dataset` | in | `raft::host_matrix_view<const float, int64_t, raft::row_major>` | a matrix view (host) to a row-major matrix [n_rows, dim] |
 
@@ -451,7 +443,53 @@ Usage example:
 
 **Additional overload:** `neighbors::vamana::build`
 
-Build the index from the dataset for efficient DiskANN search.
+Build from a device dataset (`half`).
+
+```cpp
+auto build(raft::resources const& res,
+const cuvs::neighbors::vamana::index_params& params,
+raft::device_matrix_view<const half, int64_t, raft::row_major> dataset)
+-> cuvs::neighbors::vamana::index<half, uint32_t>;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
+| `dataset` | in | `raft::device_matrix_view<const half, int64_t, raft::row_major>` | a matrix view (device) to a row-major matrix [n_rows, dim] |
+
+**Returns**
+
+[`cuvs::neighbors::vamana::index<half, uint32_t>`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index)
+
+**Additional overload:** `neighbors::vamana::build`
+
+Build from a host dataset (`half`).
+
+```cpp
+auto build(raft::resources const& res,
+const cuvs::neighbors::vamana::index_params& params,
+raft::host_matrix_view<const half, int64_t, raft::row_major> dataset)
+-> cuvs::neighbors::vamana::index<half, uint32_t>;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
+| `dataset` | in | `raft::host_matrix_view<const half, int64_t, raft::row_major>` | a matrix view (host) to a row-major matrix [n_rows, dim] |
+
+**Returns**
+
+[`cuvs::neighbors::vamana::index<half, uint32_t>`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index)
+
+**Additional overload:** `neighbors::vamana::build`
+
+Build from a device dataset (`int8_t`).
 
 ```cpp
 auto build(raft::resources const& res,
@@ -460,21 +498,11 @@ raft::device_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::vamana::index<int8_t, uint32_t>;
 ```
 
-The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
-
-Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
-
-The following distance metrics are supported:
-
-- L2
-
-Usage example:
-
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
 | `dataset` | in | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` | a matrix view (device) to a row-major matrix [n_rows, dim] |
 
@@ -484,7 +512,7 @@ Usage example:
 
 **Additional overload:** `neighbors::vamana::build`
 
-Build the index from the dataset for efficient DiskANN search.
+Build from a host dataset (`int8_t`).
 
 ```cpp
 auto build(raft::resources const& res,
@@ -493,21 +521,11 @@ raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::vamana::index<int8_t, uint32_t>;
 ```
 
-The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
-
-Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
-
-The following distance metrics are supported:
-
-- L2
-
-Usage example:
-
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
 | `dataset` | in | `raft::host_matrix_view<const int8_t, int64_t, raft::row_major>` | a matrix view (host) to a row-major matrix [n_rows, dim] |
 
@@ -517,7 +535,7 @@ Usage example:
 
 **Additional overload:** `neighbors::vamana::build`
 
-Build the index from the dataset for efficient DiskANN search.
+Build from a device dataset (`uint8_t`).
 
 ```cpp
 auto build(raft::resources const& res,
@@ -526,21 +544,11 @@ raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::vamana::index<uint8_t, uint32_t>;
 ```
 
-The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
-
-Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
-
-The following distance metrics are supported:
-
-- L2
-
-Usage example:
-
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
 | `dataset` | in | `raft::device_matrix_view<const uint8_t, int64_t, raft::row_major>` | a matrix view (device) to a row-major matrix [n_rows, dim] |
 
@@ -550,7 +558,7 @@ Usage example:
 
 **Additional overload:** `neighbors::vamana::build`
 
-Build the index from the dataset for efficient DiskANN search.
+Build from a host dataset (`uint8_t`).
 
 ```cpp
 auto build(raft::resources const& res,
@@ -559,21 +567,11 @@ raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::vamana::index<uint8_t, uint32_t>;
 ```
 
-The build utilities the Vamana insertion-based algorithm to create the graph. The algorithm starts with an empty graph and iteratively iserts batches of nodes. Each batch involves performing a greedy search for each vector to be inserted, and inserting it with edges to all nodes traversed during the search. Reverse edges are also inserted and robustPrune is applied to improve graph quality. The index_params struct controls the degree of the final graph.
-
-Alternatively, set `index_params::graph_build_params` to `graph_build_params::gpipnn_params` to build the graph with GPiPNN, which needs no graph search during construction; the resulting index is serialized in the same DiskANN format. GPiPNN requires a device-resident dataset.
-
-The following distance metrics are supported:
-
-- L2
-
-Usage example:
-
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::vamana::index_params&`](/api-reference/cpp-api-neighbors-vamana#neighbors-vamana-index-params) | parameters for building the index |
 | `dataset` | in | `raft::host_matrix_view<const uint8_t, int64_t, raft::row_major>` | a matrix view (host) to a row-major matrix [n_rows, dim] |
 
