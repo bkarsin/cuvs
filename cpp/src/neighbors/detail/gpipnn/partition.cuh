@@ -30,22 +30,24 @@
 #include <thrust/sequence.h>
 
 #include <algorithm>
+#include <memory>
 #include <numeric>
+#include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 /**
- * A set of point runs: `members` holds point ids grouped by run, and run `r` occupies
- * `members[offsets[r] .. offsets[r+1])`. After ball carving finishes, each run is a leaf.
+ * Where each run of a set of point runs sits: a members array holds point ids grouped by run, and
+ * run `r` occupies `members[h_offsets[r] .. h_offsets[r+1])`. The members live on the device in
+ * `runs` and on the host in `cpu_runs`. After ball carving finishes, each run is a leaf.
  *
- * Offsets are mirrored on the host because every round has to decide, per run, how many leaders
- * to sample and how to chunk its queries.
+ * Offsets are kept on the host because every round has to decide, per run, how many leaders to
+ * sample and how to chunk its queries.
  */
-struct runs {
-  rmm::device_uvector<id_t> members;
-  rmm::device_uvector<int64_t> offsets;
+struct run_layout {
   std::vector<int64_t> h_offsets;
   /**
    * Top-level bucket each run descends from, one entry per run.
@@ -62,14 +64,56 @@ struct runs {
    */
   std::vector<int64_t> h_bucket;
 
-  explicit runs(cuda::stream_ref stream) : members(0, stream), offsets(0, stream) {}
-
   [[nodiscard]] auto count() const -> int64_t
   {
     return h_offsets.empty() ? 0 : static_cast<int64_t>(h_offsets.size()) - 1;
   }
   [[nodiscard]] auto size_of(int64_t r) const -> int64_t { return h_offsets[r + 1] - h_offsets[r]; }
   [[nodiscard]] auto total() const -> int64_t { return h_offsets.empty() ? 0 : h_offsets.back(); }
+};
+
+/** Runs whose members live on the device, which is what every in-core round reads. */
+struct runs : run_layout {
+  rmm::device_uvector<id_t> members;
+  rmm::device_uvector<int64_t> offsets;
+
+  explicit runs(cuda::stream_ref stream) : members(0, stream), offsets(0, stream) {}
+};
+
+/**
+ * A `std::allocator` whose plain `resize` leaves elements uninitialized.
+ *
+ * A host array the size of the dataset's memberships costs more to zero-fill, single-threaded and
+ * faulting its pages in one at a time, than to fill with the data it is about to receive. Left
+ * uninitialized, its pages are first touched by whichever parallel loop writes them.
+ */
+template <typename T>
+struct default_init_allocator : std::allocator<T> {
+  template <typename U>
+  struct rebind {
+    using other = default_init_allocator<U>;
+  };
+  using std::allocator<T>::allocator;
+  template <typename U>
+  void construct(U* p) noexcept(std::is_nothrow_default_constructible_v<U>)
+  {
+    ::new (static_cast<void*>(p)) U;
+  }
+  template <typename U, typename... Args>
+  void construct(U* p, Args&&... args)
+  {
+    std::allocator_traits<std::allocator<T>>::construct(
+      static_cast<std::allocator<T>&>(*this), p, std::forward<Args>(args)...);
+  }
+};
+
+/** A host vector that `resize` does not zero-fill; see `default_init_allocator`. */
+template <typename T>
+using host_vector = std::vector<T, default_init_allocator<T>>;
+
+/** Runs whose members live on the host, which is what an out-of-core round produces. */
+struct cpu_runs : run_layout {
+  host_vector<id_t> h_members;
 };
 
 /** Statistics gathered while carving, surfaced for diagnostics and for tests to assert on. */
@@ -303,6 +347,9 @@ struct round_config {
  * Slot ids are allocated in input-run order, so the sorted output keeps runs descending from
  * the same parent adjacent and leaves `runs::h_bucket` non-decreasing. Undersized-run merging
  * depends on both.
+ *
+ * Nothing here depends on the members' id values except the top-k's tie-break, so `salt_ids`
+ * (see `segmented_topk`) is all a caller holding only some rows needs to reach the same runs.
  */
 inline void assign_then_sort_round(
   raft::resources const& res,
@@ -311,7 +358,8 @@ inline void assign_then_sort_round(
   const runs& in,
   const round_config& cfg,
   uint64_t seed,
-  runs& out)
+  runs& out,
+  const id_t* salt_ids = nullptr)
 {
   auto stream          = raft::resource::get_cuda_stream(res).get();
   const int64_t n_runs = in.count();
@@ -409,7 +457,9 @@ inline void assign_then_sort_round(
                    false,
                    raft::make_device_matrix_view<id_t, int64_t>(sel_ids.data(), n_rows, fanout),
                    std::nullopt,
-                   raft::make_device_matrix_view<id_t, int64_t>(sel_slots.data(), n_rows, fanout));
+                   raft::make_device_matrix_view<id_t, int64_t>(sel_slots.data(), n_rows, fanout),
+                   rmm::mr::get_current_device_resource_ref(),
+                   salt_ids);
 
     // The id half is never consulted, so it is released before the sort to reduce peak memory
     // usage.
@@ -525,12 +575,23 @@ inline auto count_oversized(const runs& r, int64_t max_size) -> int64_t
  * Two overlap-creating rounds produce the leaves; further rounds, if the size bound is still
  * violated, subdivide with fanout 1 and touch only the shrinking oversized tail. Chopping is a
  * last-resort backstop because its chunks are arbitrary subsets rather than balls.
+ *
+ * `round0`, when given, is round 0's result computed elsewhere, as `ooc_round0` does from a
+ * dataset in host memory: its top-level buckets, with the bucket ids round 0 assigns. Carving
+ * continues from round 1, and the leaves are the ones the full carve would give.
+ *
+ * The buckets may be any contiguous range of round 0's, carved on their own: every later step is
+ * local to a bucket. `dataset` and `norms` then hold only those buckets' points, at positions of
+ * their own that the runs' members name, and `salt_ids` maps each position to the point's global
+ * id, which is all the carve needs to give those buckets the leaves the full carve does.
  */
 inline auto ball_carve(raft::resources const& res,
                        raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
                        raft::device_vector_view<const float, int64_t> norms,
                        const index_params& params,
-                       carve_stats& stats) -> runs
+                       carve_stats& stats,
+                       std::optional<runs> round0 = std::nullopt,
+                       const id_t* salt_ids       = nullptr) -> runs
 {
   auto stream            = raft::resource::get_cuda_stream(res).get();
   const int64_t n_rows   = dataset.extent(0);
@@ -538,16 +599,19 @@ inline auto ball_carve(raft::resources const& res,
   const int64_t target =
     (static_cast<int64_t>(params.min_leaf_size) + static_cast<int64_t>(params.max_leaf_size)) / 2;
 
-  // Seed with a single run holding every point in id order.
+  // Seed with a single run holding every point in id order, unless round 0 was carved elsewhere.
   runs cur(stream);
-  cur.members.resize(n_rows, stream);
-  raft::linalg::map_offset(res,
-                           raft::make_device_vector_view<id_t, int64_t>(cur.members.data(), n_rows),
-                           raft::cast_op<id_t>{});
-  set_layout(res, cur, std::vector<int64_t>{0, n_rows}, std::vector<int64_t>{0});
+  if (!round0.has_value()) {
+    cur.members.resize(n_rows, stream);
+    raft::linalg::map_offset(
+      res,
+      raft::make_device_vector_view<id_t, int64_t>(cur.members.data(), n_rows),
+      raft::cast_op<id_t>{});
+    set_layout(res, cur, std::vector<int64_t>{0, n_rows}, std::vector<int64_t>{0});
 
-  // A dataset that already fits in one leaf needs no carving.
-  if (n_rows <= max_leaf) { return cur; }
+    // A dataset that already fits in one leaf needs no carving.
+    if (n_rows <= max_leaf) { return cur; }
+  }
 
   // Round 0's leader count: sized by rate, floored at the fanout and capped by `max_leaders`.
   // The cap is what keeps the top level from widening, since round 0 scores every point against
@@ -589,10 +653,17 @@ inline auto ball_carve(raft::resources const& res,
   // The two overlap-creating rounds are unconditional; `max_rounds` bounds only the subdivision
   // rounds after them, and those stop as soon as nothing is oversized.
   const int64_t n_rounds = std::max<int64_t>(2, static_cast<int64_t>(params.max_rounds));
-  for (int64_t round = 0; round < n_rounds; round++) {
+  int64_t first_round    = 0;
+  if (round0.has_value()) {
+    cur              = std::move(*round0);
+    stats.rounds_run = 1;
+    first_round      = 1;
+  }
+  for (int64_t round = first_round; round < n_rounds; round++) {
     if (round >= 2 && count_oversized(cur, max_leaf) == 0) { break; }
     runs next(stream);
-    assign_then_sort_round(res, dataset, norms, cur, config_for(round), seed_for(round), next);
+    assign_then_sort_round(
+      res, dataset, norms, cur, config_for(round), seed_for(round), next, salt_ids);
     cur = std::move(next);
     if (round == 0) {
       // Round 0's runs are the top-level buckets, so each becomes its own; the rounds after this

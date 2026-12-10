@@ -20,4 +20,22 @@ void build_graph(raft::resources const& res,
   detail::build_graph<DataT>(res, params, dataset, graph);
 }
 
+template <typename DataT>
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  detail::build_graph<DataT>(res, params, dataset, graph);
+}
+
+template <typename DataT>
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  detail::build_graph<DataT>(res, params, dataset, graph);
+}
+
 }  // namespace cuvs::neighbors::experimental::gpipnn

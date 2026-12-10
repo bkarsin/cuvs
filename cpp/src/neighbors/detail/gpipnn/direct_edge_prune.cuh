@@ -22,6 +22,8 @@
 #include <thrust/fill.h>
 #include <thrust/sequence.h>
 
+#include <limits>
+
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 /**
@@ -50,25 +52,54 @@ namespace cuvs::neighbors::experimental::gpipnn::detail {
  *   than id order shrinks the set of accumulator rows the resident blocks touch, since a row's
  *   accepted neighbours are its own near neighbours. Every row is still handled by exactly one
  *   block writing only its own graph row, so the permutation cannot change the graph.
+ *
+ * The reservoir arrays may live in device memory or in pinned host memory, and may hold either
+ * every row or only a staged subset:
+ *
+ *   `row_slot`, when given, maps a point id to the row of `acc_ids` / `acc_dists` holding its
+ *   reservoir, for both the owner and every witness. It must cover the owner of every launched
+ *   row and the first `max_witnesses` candidates of those owners, the only ones that can be
+ *   scanned. `acc_counts` is indexed the same way, by row, so a staged subset carries its own
+ *   counts and nothing here is sized by the dataset but `row_slot` itself.
+ *
+ *   `n_launch_rows` is the grid size, `n_rows` the size of the whole dataset, which is what the
+ *   ring filler wraps over. With `graph_by_block` the output row is `blockIdx.x` instead of the
+ *   owner id, so a batch can write into a buffer of its own.
+ *
+ *   `max_witnesses` limits witnesses to the candidates nearest the owner: an accepted candidate's
+ *   reservoir is scanned only if it sits among the first `max_witnesses` of the row, and
+ *   acceptances past that point add no occlusion. See `index_params::max_witnesses`.
+ *
+ * The graph row is assembled in shared memory and written once, coalesced, at the end: over a
+ * zero-copy mapping a store per accepted id would cost a PCIe transaction each.
+ *
+ * `stats`, when given, accumulates {witness scans, witness entries read, own entries read}.
  */
 RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
                                      const float* __restrict__ acc_dists,
                                      const uint32_t* __restrict__ acc_counts,
+                                     const int32_t* __restrict__ row_slot,
                                      const id_t* __restrict__ row_order,
+                                     int64_t n_launch_rows,
                                      int64_t n_rows,
                                      int64_t l_max,
                                      int32_t slots,
                                      int64_t degree,
                                      float alpha,
-                                     id_t* __restrict__ graph)
+                                     int32_t max_witnesses,
+                                     bool graph_by_block,
+                                     id_t* __restrict__ graph,
+                                     unsigned long long* __restrict__ stats)
 {
-  if (blockIdx.x >= static_cast<uint64_t>(n_rows)) { return; }
-  const int64_t p    = row_order == nullptr ? static_cast<int64_t>(blockIdx.x)
-                                            : static_cast<int64_t>(row_order[blockIdx.x]);
-  const int32_t tid  = static_cast<int32_t>(threadIdx.x);
-  const int32_t nthr = static_cast<int32_t>(blockDim.x);
+  if (blockIdx.x >= static_cast<uint64_t>(n_launch_rows)) { return; }
+  const int64_t p        = row_order == nullptr ? static_cast<int64_t>(blockIdx.x)
+                                                : static_cast<int64_t>(row_order[blockIdx.x]);
+  const int32_t tid      = static_cast<int32_t>(threadIdx.x);
+  const int32_t nthr     = static_cast<int32_t>(blockDim.x);
+  const int64_t own_row  = row_slot == nullptr ? p : static_cast<int64_t>(row_slot[p]);
+  const int64_t out_base = (graph_by_block ? static_cast<int64_t>(blockIdx.x) : p) * degree;
 
-  const int32_t c = static_cast<int32_t>(acc_counts[p]);
+  const int32_t c = static_cast<int32_t>(acc_counts[own_row]);
   // A power of two, so `& slot_mask` is `% slots`. `direct_edge_prune` guarantees it.
   const uint32_t slot_mask = static_cast<uint32_t>(slots) - 1u;
 
@@ -79,11 +110,12 @@ RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
   float* occ         = reinterpret_cast<float*>(cand_dists + l_max);
   id_t* table_id     = reinterpret_cast<id_t*>(occ + l_max);
   int32_t* table_idx = reinterpret_cast<int32_t*>(table_id + slots);
-  uint8_t* accepted  = reinterpret_cast<uint8_t*>(table_idx + slots);
+  id_t* out_ids      = reinterpret_cast<id_t*>(table_idx + slots);
+  uint8_t* accepted  = reinterpret_cast<uint8_t*>(out_ids + degree);
 
   for (int32_t i = tid; i < c; i += nthr) {
-    cand_ids[i]   = acc_ids[p * l_max + i];
-    cand_dists[i] = acc_dists[p * l_max + i];
+    cand_ids[i]   = acc_ids[own_row * l_max + i];
+    cand_dists[i] = acc_dists[own_row * l_max + i];
     occ[i]        = 0.0f;
     accepted[i]   = 0;
   }
@@ -107,6 +139,10 @@ RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
   if (tid == 0) { n_accepted = 0; }
   __syncthreads();
 
+  // Every thread takes the same path through the loops below, so these stay block-uniform.
+  int32_t n_scanned        = 0;
+  uint64_t witness_entries = 0;
+
   // The ramp: strictest threshold first, so the diverse edges get their slots before the
   // near-duplicates do, growing by this factor between rounds.
   constexpr float kAlphaRampStep = 1.2f;
@@ -117,7 +153,7 @@ RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
       if (occ[i] > cur_alpha) { continue; }
       const id_t p_star = cand_ids[i];
       if (tid == 0) {
-        graph[p * degree + n_accepted] = p_star;
+        out_ids[n_accepted] = p_star;
         n_accepted++;
         accepted[i] = 1;
       }
@@ -126,10 +162,16 @@ RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
 
       // Everything p* witnesses that this row also holds and has not yet reached is a
       // candidate for occlusion.
-      const int32_t c_star = static_cast<int32_t>(acc_counts[p_star]);
+      const bool scan        = i < max_witnesses;
+      const int64_t star_row = !scan || row_slot == nullptr
+                                 ? static_cast<int64_t>(p_star)
+                                 : static_cast<int64_t>(row_slot[p_star]);
+      const int32_t c_star   = scan ? static_cast<int32_t>(acc_counts[star_row]) : 0;
+      n_scanned += scan ? 1 : 0;
+      witness_entries += static_cast<uint64_t>(c_star);
       for (int32_t j = tid; j < c_star; j += nthr) {
-        const id_t q         = acc_ids[static_cast<int64_t>(p_star) * l_max + j];
-        const float d_star_q = acc_dists[static_cast<int64_t>(p_star) * l_max + j];
+        const id_t q         = acc_ids[star_row * l_max + j];
+        const float d_star_q = acc_dists[star_row * l_max + j];
         int32_t slot         = static_cast<int32_t>((q * 2654435761u) & slot_mask);
         int32_t probes       = 0;
         while (probes < slots && table_id[slot] != kInvalidId) {
@@ -158,7 +200,7 @@ RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
   if (tid == 0) {
     for (int32_t i = 0; i < c && n_accepted < degree; i++) {
       if (accepted[i] != 0) { continue; }
-      graph[p * degree + n_accepted] = cand_ids[i];
+      out_ids[n_accepted] = cand_ids[i];
       n_accepted++;
     }
 
@@ -187,9 +229,19 @@ RAFT_KERNEL direct_edge_prune_kernel(const id_t* __restrict__ acc_ids,
       // The clamp only keeps a wrap onto `p` from turning a future invariant change into a
       // self-loop.
       if (offset >= n_rows) { offset = n_rows - 1; }
-      graph[p * degree + i] = static_cast<id_t>((p + offset) % n_rows);
+      out_ids[i] = static_cast<id_t>((p + offset) % n_rows);
       offset++;
     }
+
+    if (stats != nullptr) {
+      atomicAdd(&stats[0], static_cast<unsigned long long>(n_scanned));
+      atomicAdd(&stats[1], static_cast<unsigned long long>(witness_entries));
+      atomicAdd(&stats[2], static_cast<unsigned long long>(c));
+    }
+  }
+  __syncthreads();
+  for (int64_t i = tid; i < degree; i += nthr) {
+    graph[out_base + i] = out_ids[i];
   }
 }
 
@@ -256,29 +308,31 @@ inline auto build_prune_order(raft::resources const& res, const runs& leaves, in
   return order;
 }
 
+/** Threads per block of `direct_edge_prune_kernel`. */
+inline constexpr int kPruneBlockThreads = 128;
+
+/** Map size and dynamic shared memory of one `direct_edge_prune_kernel` launch. */
+struct prune_launch_config {
+  int32_t slots;
+  size_t smem;
+};
+
 /**
- * Dispatches `direct_edge_prune_kernel`, sizing its candidate-position map on the way.
+ * Sizes `direct_edge_prune_kernel`'s candidate-position map.
  *
  * The slot count affects only the probe chain length, not the result, but it must be a power of
  * two so the kernel can wrap with a mask instead of a division. A looser-loaded map is faster
  * until the extra shared memory costs occupancy, so the larger of the two candidate sizes is
- * taken only when the occupancy calculator agrees.
+ * taken only when the occupancy calculator agrees and it fits the default dynamic limit.
  */
-inline void direct_edge_prune(raft::resources const& res,
-                              const accumulator& acc,
-                              const index_params& params,
-                              raft::device_matrix_view<id_t, int64_t, raft::row_major> graph,
-                              const id_t* row_order = nullptr)
+inline auto direct_edge_prune_config(int64_t l_max, int64_t degree) -> prune_launch_config
 {
-  auto stream          = raft::resource::get_cuda_stream(res).get();
-  const int64_t n_rows = graph.extent(0);
-  const int64_t degree = graph.extent(1);
-  const int64_t l_max  = acc.l_max;
-
-  const auto smem_for = [l_max](int64_t slots) {
+  constexpr size_t kDefaultSmemLimit = size_t{48} << 10;
+  const auto smem_for                = [l_max, degree](int64_t slots) {
     const size_t per_candidate = sizeof(id_t) + 2 * sizeof(float) + sizeof(uint8_t);
     return static_cast<size_t>(l_max) * per_candidate +
-           static_cast<size_t>(slots) * (sizeof(id_t) + sizeof(int32_t));
+           static_cast<size_t>(slots) * (sizeof(id_t) + sizeof(int32_t)) +
+           static_cast<size_t>(degree) * sizeof(id_t);
   };
   int64_t small = 1;
   while (small < 2 * l_max) {
@@ -287,25 +341,100 @@ inline void direct_edge_prune(raft::resources const& res,
   const int64_t large = 2 * small;
   int b_small = 0, b_large = 0;
   RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &b_small, direct_edge_prune_kernel, 128, smem_for(small)));
-  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &b_large, direct_edge_prune_kernel, 128, smem_for(large)));
-  const int64_t slots = b_large >= b_small ? large : small;
-  const size_t smem   = smem_for(slots);
-  raft::launch_kernel({res, smem},
+    &b_small, direct_edge_prune_kernel, kPruneBlockThreads, smem_for(small)));
+  if (smem_for(large) <= kDefaultSmemLimit) {
+    RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &b_large, direct_edge_prune_kernel, kPruneBlockThreads, smem_for(large)));
+  }
+  const int64_t slots = b_large > 0 && b_large >= b_small ? large : small;
+  return {static_cast<int32_t>(slots), smem_for(slots)};
+}
+
+/** `index_params::max_witnesses` as the kernel reads it, where 0 means no limit. */
+inline auto kernel_max_witnesses(const index_params& params) -> int32_t
+{
+  constexpr auto kNoLimit = std::numeric_limits<int32_t>::max();
+  return params.max_witnesses == 0 || params.max_witnesses > static_cast<uint32_t>(kNoLimit)
+           ? kNoLimit
+           : static_cast<int32_t>(params.max_witnesses);
+}
+
+/**
+ * Everything one `direct_edge_prune_kernel` launch reads and writes. The reservoir arrays and the
+ * graph may be device or pinned host pointers; see the kernel for the meaning of each field.
+ */
+struct prune_launch_args {
+  const id_t* ids;
+  const float* dists;
+  const uint32_t* counts;
+  const int32_t* row_slot;
+  const id_t* row_order;
+  int64_t n_launch_rows;
+  int64_t n_rows;
+  int64_t l_max;
+  int64_t degree;
+  bool graph_by_block;
+  id_t* graph;
+  unsigned long long* stats;
+};
+
+/** Launches `direct_edge_prune_kernel` on `stream`. */
+inline void launch_direct_edge_prune(cudaStream_t stream,
+                                     const prune_launch_config& config,
+                                     const prune_launch_args& a,
+                                     const index_params& params)
+{
+  if (a.n_launch_rows <= 0) { return; }
+  raft::launch_kernel({stream, config.smem},
+                      a.n_launch_rows,
+                      kPruneBlockThreads,
+                      direct_edge_prune_kernel,
+                      a.ids,
+                      a.dists,
+                      a.counts,
+                      a.row_slot,
+                      a.row_order,
+                      a.n_launch_rows,
+                      a.n_rows,
+                      a.l_max,
+                      config.slots,
+                      a.degree,
+                      params.alpha,
+                      kernel_max_witnesses(params),
+                      a.graph_by_block,
+                      a.graph,
+                      a.stats);
+}
+
+/** Prunes every row of a device-resident accumulator into a device graph. */
+inline void direct_edge_prune(raft::resources const& res,
+                              const accumulator& acc,
+                              const index_params& params,
+                              raft::device_matrix_view<id_t, int64_t, raft::row_major> graph,
+                              const id_t* row_order = nullptr)
+{
+  const int64_t n_rows = graph.extent(0);
+  const int64_t degree = graph.extent(1);
+  const auto config    = direct_edge_prune_config(acc.l_max, degree);
+  raft::launch_kernel({res, config.smem},
                       n_rows,
-                      128,
+                      kPruneBlockThreads,
                       direct_edge_prune_kernel,
                       acc.ids.data(),
                       acc.dists.data(),
                       acc.counts.data(),
+                      static_cast<const int32_t*>(nullptr),
                       row_order,
                       n_rows,
-                      l_max,
-                      static_cast<int32_t>(slots),
+                      n_rows,
+                      acc.l_max,
+                      config.slots,
                       degree,
                       params.alpha,
-                      graph.data_handle());
+                      kernel_max_witnesses(params),
+                      false,
+                      graph.data_handle(),
+                      static_cast<unsigned long long*>(nullptr));
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

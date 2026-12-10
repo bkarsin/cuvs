@@ -7,6 +7,7 @@
 
 #include "../ann_gpipnn.cuh"
 
+#include <cstring>
 #include <limits>
 #include <random>
 #include <tuple>
@@ -28,6 +29,13 @@ TEST_P(AnnGpipnnTestF_U32, CosineRecall)
 TEST_P(AnnGpipnnTestF_U32, UnsupportedMetricRejected) { this->testUnsupportedMetricRejected(); }
 TEST_P(AnnGpipnnTestF_U32, SelectKBoundEnforced) { this->testSelectKBoundEnforced(); }
 TEST_P(AnnGpipnnTestF_U32, Determinism) { this->testDeterminism(); }
+TEST_P(AnnGpipnnTestF_U32, OutOfCorePrune) { this->testOutOfCorePrune(); }
+TEST_P(AnnGpipnnTestF_U32, OutOfCoreRound0) { this->testOutOfCoreRound0(); }
+TEST_P(AnnGpipnnTestF_U32, HostDataset) { this->testHostDataset(); }
+TEST_P(AnnGpipnnTestF_U32, ReducedRecords) { this->testReducedRecords(); }
+TEST_P(AnnGpipnnTestF_U32, BucketBatch) { this->testBucketBatch(); }
+TEST_P(AnnGpipnnTestF_U32, HostPruneOrder) { this->testHostPruneOrder(); }
+TEST_P(AnnGpipnnTestF_U32, BucketGroups) { this->testBucketGroups(); }
 
 INSTANTIATE_TEST_CASE_P(AnnGpipnnTest, AnnGpipnnTestF_U32, ::testing::ValuesIn(inputs));
 
@@ -62,6 +70,13 @@ TEST_P(AnnGpipnnLargeTestF_U32, EdgeLengths) { this->testEdgeLengths(); }
 // The reservoirs only overflow the output degree at this scale, which is the regime where the
 // prune's occlusion rounds actually have to choose between candidates.
 TEST_P(AnnGpipnnLargeTestF_U32, Determinism) { this->testDeterminism(); }
+TEST_P(AnnGpipnnLargeTestF_U32, OutOfCorePrune) { this->testOutOfCorePrune(); }
+TEST_P(AnnGpipnnLargeTestF_U32, OutOfCoreRound0) { this->testOutOfCoreRound0(); }
+TEST_P(AnnGpipnnLargeTestF_U32, HostDataset) { this->testHostDataset(); }
+TEST_P(AnnGpipnnLargeTestF_U32, ReducedRecords) { this->testReducedRecords(); }
+TEST_P(AnnGpipnnLargeTestF_U32, BucketBatch) { this->testBucketBatch(); }
+TEST_P(AnnGpipnnLargeTestF_U32, HostPruneOrder) { this->testHostPruneOrder(); }
+TEST_P(AnnGpipnnLargeTestF_U32, BucketGroups) { this->testBucketGroups(); }
 
 const std::vector<AnnGpipnnInputs> large_inputs = {
   {100000, 64, 64, 128, 64, 512, 1000, 10, 128, 0.85, 1.0},
@@ -297,6 +312,223 @@ TEST(AnnGpipnnMaxAbs, HintMatchesMeasurementAndRejectsUnderestimate)
   rejects(-1.0f);
   rejects(std::numeric_limits<float>::infinity());
   rejects(std::numeric_limits<float>::quiet_NaN());
+}
+
+/**
+ * Float rows peaking past half's range, scaled chunk by chunk by the out-of-core round 0.
+ *
+ * Chunks peak in different powers of two, so they are converted at different scales from each
+ * other and from the in-core build's single global one. Assignment only compares one point's
+ * distances to the leaders, which every power-of-two scale multiplies exactly, so the buckets, and
+ * the graph built on from them, must still be the in-core ones; the peak the round reduces must be
+ * the dataset's.
+ */
+TEST(AnnGpipnnOutOfCore, PerChunkScaleMatchesGlobalScale)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+
+  constexpr int64_t kRows = 300000;
+  constexpr int64_t kDim  = 16;
+  index_params params;
+  params.graph_degree   = 32;
+  params.max_candidates = 64;
+  const auto plan       = detail::plan_round0(params, kRows, kDim, kRows / 6);
+  ASSERT_GT(plan.n_chunks(), 2);
+
+  // The first sixth's rows peak three powers of two above the rest, all but the leaders among
+  // them: a chunk's scale answers to its own peak and the leaders', so leaving the leaders small
+  // is what makes the chunks over that sixth and the ones past it certain to scale differently.
+  std::vector<bool> is_leader(kRows, false);
+  for (const auto l : plan.leaders) {
+    is_leader[l] = true;
+  }
+  std::vector<float> h_data(kRows * kDim);
+  std::mt19937 rng(11);
+  std::normal_distribution<float> gauss(0.0f, 1.0e5f);
+  for (int64_t r = 0; r < kRows; r++) {
+    const float boost = r < kRows / 6 && !is_leader[r] ? 8.0f : 1.0f;
+    for (int64_t j = 0; j < kDim; j++) {
+      h_data[r * kDim + j] = gauss(rng) * boost;
+    }
+  }
+  auto peak_of = [&](int64_t lo, int64_t hi) {
+    float p = 0.0f;
+    for (int64_t i = lo * kDim; i < hi * kDim; i++) {
+      p = std::max(p, std::abs(h_data[i]));
+    }
+    return p;
+  };
+  const float peak  = peak_of(0, kRows);
+  const float scale = detail::half_cast_scale(peak);
+  ASSERT_LT(scale, 1.0f) << "the data has to need rescaling for this to test anything";
+  float leader_peak = 0.0f;
+  for (const auto l : plan.leaders) {
+    leader_peak = std::max(leader_peak, peak_of(l, l + 1));
+  }
+  std::set<float> chunk_scales;
+  for (int64_t c = 0; c < plan.n_chunks(); c++) {
+    const int64_t lo = c * plan.chunk_rows;
+    const float p    = peak_of(lo, std::min(kRows, lo + plan.chunk_rows));
+    chunk_scales.insert(detail::half_cast_scale(std::max(p, leader_peak)));
+  }
+  ASSERT_GT(chunk_scales.size(), 1u) << "every chunk scales alike, so nothing here is tested";
+
+  auto data = raft::make_device_matrix<float, int64_t>(res, kRows, kDim);
+  raft::update_device(data.data_handle(), h_data.data(), h_data.size(), stream);
+  rmm::device_uvector<half> operand(kRows * kDim, stream);
+  detail::cast_to_half(res, data.data_handle(), operand.data(), kRows * kDim, scale);
+  rmm::device_uvector<float> norms(kRows, stream);
+  detail::row_norms(operand.data(), kRows, kDim, norms.data(), stream.get());
+  auto data_view = raft::make_device_matrix_view<const half, int64_t, raft::row_major>(
+    operand.data(), kRows, kDim);
+  auto norms_view = raft::make_device_vector_view<const float, int64_t>(norms.data(), kRows);
+
+  auto workers = detail::make_ooc_workers(res, 2, int64_t{1} << 30);
+  detail::round0_workspace ws(plan, workers, sizeof(float));
+  detail::cpu_runs got;
+  const auto result = detail::ooc_round0(
+    params, plan, detail::round0_host_source<float>{h_data.data()}, workers, ws, got);
+  EXPECT_EQ(result.peak, peak);
+  EXPECT_EQ(result.scale, scale);
+
+  // A host copy of the operand is at the global scale too, chunks that were converted at their own
+  // scale included.
+  {
+    detail::round0_workspace hws(plan, workers, sizeof(float), true);
+    std::vector<half> host_operand(kRows * kDim);
+    detail::round0_host_source<float> src{h_data.data()};
+    src.host_operand_out = host_operand.data();
+    detail::cpu_runs again;
+    detail::ooc_round0(params, plan, src, workers, hws, again);
+    std::vector<half> want(kRows * kDim);
+    raft::update_host(want.data(), operand.data(), want.size(), stream);
+    raft::resource::sync_stream(res);
+    ASSERT_EQ(0, std::memcmp(host_operand.data(), want.data(), want.size() * sizeof(half)))
+      << "the host operand is not at the global scale";
+  }
+
+  // The leaves carved on from those buckets, and the graph, against the in-core build.
+  detail::carve_stats stats_ooc, stats_core;
+  auto leaves_ooc = detail::ball_carve(
+    res, data_view, norms_view, params, stats_ooc, detail::to_device_runs(res, got));
+  auto leaves_core = detail::ball_carve(res, data_view, norms_view, params, stats_core);
+  ASSERT_EQ(leaves_ooc.h_offsets, leaves_core.h_offsets);
+  std::vector<detail::id_t> m_ooc(leaves_ooc.members.size()), m_core(leaves_core.members.size());
+  raft::update_host(m_ooc.data(), leaves_ooc.members.data(), m_ooc.size(), stream);
+  raft::update_host(m_core.data(), leaves_core.members.data(), m_core.size(), stream);
+  raft::resource::sync_stream(res);
+  ASSERT_EQ(m_ooc, m_core) << "per-chunk scaling changed the carve";
+
+  auto g_ooc  = raft::make_device_matrix<uint32_t, int64_t>(res, kRows, params.graph_degree);
+  auto g_core = raft::make_device_matrix<uint32_t, int64_t>(res, kRows, params.graph_degree);
+  detail::build_graph_from_leaves(res, params, data_view, norms_view, leaves_ooc, g_ooc.view());
+  build_graph(res, params, raft::make_const_mdspan(data.view()), g_core.view());
+  std::vector<uint32_t> h_ooc(kRows * params.graph_degree), h_core(kRows * params.graph_degree);
+  raft::update_host(h_ooc.data(), g_ooc.data_handle(), h_ooc.size(), stream);
+  raft::update_host(h_core.data(), g_core.data_handle(), h_core.size(), stream);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(h_ooc, h_core) << "the graph built from the per-chunk scaled round 0 differs";
+
+  // The public host-dataset overload, which sizes its own chunks, ends in the same graph.
+  auto g_host = raft::make_device_matrix<uint32_t, int64_t>(res, kRows, params.graph_degree);
+  build_graph(res,
+              params,
+              raft::make_host_matrix_view<const float, int64_t>(h_data.data(), kRows, kDim),
+              g_host.view());
+  std::vector<uint32_t> h_host(kRows * params.graph_degree);
+  raft::update_host(h_host.data(), g_host.data_handle(), h_host.size(), stream);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(h_host, h_core) << "the host-dataset overload built a different graph";
+}
+
+/**
+ * Round 0 under a raft dry run: its workers inherit the dry-run flag and memory resources from the
+ * caller, so their pools and pinned buffers are counted, and nothing executes.
+ *
+ * A dry run hands every allocation the same small probe buffer, so any copy or kernel that did
+ * run would write past it; a clean device afterwards is what shows none did.
+ */
+TEST(AnnGpipnnOutOfCore, Round0DryRun)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+
+  constexpr int64_t kRows = 200000;
+  constexpr int64_t kDim  = 32;
+  std::vector<float> h_data(kRows * kDim);
+  std::mt19937 rng(5);
+  std::normal_distribution<float> gauss(0.0f, 1.0f);
+  for (auto& v : h_data) {
+    v = gauss(rng);
+  }
+  index_params params;
+  params.graph_degree   = 32;
+  params.max_candidates = 64;
+
+  detail::round0_sizing sizing{};
+  detail::cpu_runs got;
+  const auto stats = raft::util::dry_run_execute(res, [&](raft::resources const& r) {
+    sizing = detail::size_round0(params, kRows, kDim, sizeof(float), int64_t{2} << 30, 2);
+    auto workers =
+      detail::make_ooc_workers(r, sizing.n_workers, sizing.pool_bytes * sizing.n_workers);
+    for (auto& w : workers) {
+      ASSERT_TRUE(w->dry_run()) << "a worker did not inherit the dry-run flag";
+    }
+    detail::round0_workspace ws(sizing.plan, workers, sizeof(float));
+    detail::ooc_round0(
+      params, sizing.plan, detail::round0_host_source<float>{h_data.data()}, workers, ws, got);
+  });
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << "something executed during the dry run";
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+
+  EXPECT_GE(stats.device_global, static_cast<size_t>(sizing.pool_bytes * sizing.n_workers))
+    << "the workers' pools were not counted";
+  EXPECT_GT(stats.host_pinned, 0u) << "the workers' pinned staging was not counted";
+  // The buckets are laid out at their expected size for later stages to plan from.
+  ASSERT_EQ(got.total(), kRows * static_cast<int64_t>(params.fanout_level0));
+  EXPECT_EQ(got.count(), sizing.plan.n_slots);
+}
+
+/**
+ * The out-of-core back half under a dry run: nothing may execute or write the graph, and its
+ * device reservations, at least the staged prune's per-point row map, must be counted.
+ */
+TEST(AnnGpipnnOutOfCore, BackHalfDryRun)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+
+  constexpr int64_t kRows = 200000;
+  constexpr int64_t kDim  = 32;
+  rmm::device_uvector<float> data(kRows * kDim, stream);
+  raft::random::RngState rng(7);
+  raft::random::normal(res, rng, data.data(), data.size(), 0.0f, 1.0f);
+  index_params params;
+  params.graph_degree   = 32;
+  params.max_candidates = 64;
+  scoring_operand<float> op(res, data.data(), kRows, kDim);
+  detail::carve_stats cstats;
+  auto leaves = detail::ball_carve(res, op.view(), op.norms_view(), params, cstats);
+  std::vector<uint32_t> graph(kRows * params.graph_degree, 0u);
+
+  const auto stats = raft::util::dry_run_execute(res, [&](raft::resources const& r) {
+    detail::build_graph_from_leaves_out_of_core(
+      r,
+      params,
+      op.view(),
+      op.norms_view(),
+      leaves,
+      raft::make_host_matrix_view<uint32_t, int64_t>(graph.data(), kRows, params.graph_degree));
+  });
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << "something executed during the dry run";
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  EXPECT_GE(stats.device_global, static_cast<size_t>(kRows) * sizeof(int32_t))
+    << "the back half's device reservations were not counted";
+  EXPECT_TRUE(std::all_of(graph.begin(), graph.end(), [](uint32_t v) { return v == 0u; }))
+    << "the dry run wrote the graph";
 }
 
 TEST(AnnGpipnnValidation, RejectsOddDimension)

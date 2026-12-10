@@ -22,7 +22,9 @@
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -168,7 +170,8 @@ RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
                               int64_t k,
                               id_t* __restrict__ out_ids,
                               float* __restrict__ out_dists,
-                              id_t* __restrict__ out_cand_slots)
+                              id_t* __restrict__ out_cand_slots,
+                              const id_t* __restrict__ salt_ids)
 {
   const int lane    = static_cast<int>(threadIdx.x) & (warpSize - 1);
   const int n_warps = static_cast<int>(blockDim.x) / warpSize;
@@ -189,7 +192,7 @@ RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
   const float* dot_row = dots + row * cand_pad;
   const int64_t n_cand = s.cand_count;
 
-  const uint32_t salt = row_salt(q_id);
+  const uint32_t salt = row_salt(salt_ids == nullptr ? q_id : salt_ids[q_id]);
 
   uint64_t best[K];
 #pragma unroll
@@ -245,6 +248,92 @@ inline auto is_l2_hint_refusal(cudaError_t err) -> bool
 }
 
 /**
+ * The device-wide persisting-L2 carve-out, shared by every live `persisting_l2_window` in the
+ * process.
+ *
+ * The limit is one value per device, while windows can be open on several streams at once: the
+ * workers of an out-of-core build each open their own, and so do concurrent builds. Each window
+ * registers here; the first raises the limit if it is too small, later ones raise it further if
+ * they need more, and only the last to close restores the value found before the first, and only
+ * if nothing outside has changed it since. Raising and restoring per window instead lets one
+ * window's close cut another's carve-out short.
+ */
+class l2_carveout {
+ public:
+  /** Registers a window needing `bytes`, raising the limit if needed. False if refused. */
+  static auto acquire(int device, size_t bytes) -> bool
+  {
+    auto& self = instance();
+    std::scoped_lock lock(self.mutex_);
+    auto& d = self.devices_[device];
+    if (d.users == 0) {
+      size_t prior        = 0;
+      const auto read_err = cudaDeviceGetLimit(&prior, cudaLimitPersistingL2CacheSize);
+      if (read_err != cudaSuccess) {
+        if (!is_l2_hint_refusal(read_err)) {
+          raft::check_cuda_error(read_err, "cudaDeviceGetLimit(cudaLimitPersistingL2CacheSize)");
+        }
+        (void)cudaGetLastError();
+        RAFT_LOG_DEBUG("gpipnn: L2 carve-out unreadable (%s); running without it",
+                       cudaGetErrorString(read_err));
+        return false;
+      }
+      d.prior  = prior;
+      d.raised = 0;
+    }
+    if (std::max(d.prior, d.raised) < bytes) {
+      const auto limit_err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, bytes);
+      if (limit_err != cudaSuccess) {
+        if (!is_l2_hint_refusal(limit_err)) {
+          raft::check_cuda_error(limit_err, "cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize)");
+        }
+        (void)cudaGetLastError();
+        RAFT_LOG_DEBUG("gpipnn: L2 carve-out of %zu bytes refused (%s); running without it",
+                       bytes,
+                       cudaGetErrorString(limit_err));
+        return false;
+      }
+      d.raised = bytes;
+    }
+    d.users++;
+    return true;
+  }
+
+  /** Unregisters a window; the last one restores the limit found before the first. */
+  static void release(int device) noexcept
+  {
+    auto& self = instance();
+    std::scoped_lock lock(self.mutex_);
+    auto& d = self.devices_[device];
+    if (d.users == 0 || --d.users > 0 || d.raised == 0) { return; }
+    // A failed read leaves `current` at 0, which never matches the nonzero raise, so the rollback
+    // is skipped on its own; anything else means someone outside raised it further since.
+    size_t current = 0;
+    RAFT_CUDA_TRY_NO_THROW(cudaDeviceGetLimit(&current, cudaLimitPersistingL2CacheSize));
+    if (current == d.raised) {
+      RAFT_CUDA_TRY_NO_THROW(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, d.prior));
+    }
+    d.raised = 0;
+  }
+
+ private:
+  struct device_state {
+    int users     = 0;
+    size_t prior  = 0;
+    size_t raised = 0;
+  };
+
+  static auto instance() -> l2_carveout&
+  {
+    static l2_carveout carveout;
+    return carveout;
+  }
+
+  std::mutex mutex_;
+  std::unordered_map<int, device_state> devices_;
+};
+
+/**
  * Marks a buffer as persisting in L2 for as long as the guard lives.
  *
  * `dots` is the one buffer worth holding: the GEMM writes it and selection reads it straight back,
@@ -268,37 +357,11 @@ class persisting_l2_window {
     // which would let later rows evict earlier ones from the reserved lines.
     const int64_t window = std::min<int64_t>(bytes, max_window);
 
-    // The carve-out is device-wide, so a concurrent build may already have raised it. Growing it
-    // only when it is too small, and rolling back only a value this guard itself wrote, keeps two
-    // builds from cutting each other's window short.
-    size_t prior_limit  = 0;
-    const auto read_err = cudaDeviceGetLimit(&prior_limit, cudaLimitPersistingL2CacheSize);
-    if (read_err != cudaSuccess) {
-      if (!is_l2_hint_refusal(read_err)) {
-        raft::check_cuda_error(read_err, "cudaDeviceGetLimit(cudaLimitPersistingL2CacheSize)");
-      }
-      (void)cudaGetLastError();
-      RAFT_LOG_DEBUG("gpipnn: L2 carve-out unreadable (%s); running without it",
-                     cudaGetErrorString(read_err));
-      return;
-    }
-    if (prior_limit < static_cast<size_t>(window)) {
-      const auto limit_err =
-        cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(window));
-      if (limit_err != cudaSuccess) {
-        if (!is_l2_hint_refusal(limit_err)) {
-          raft::check_cuda_error(limit_err, "cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize)");
-        }
-        (void)cudaGetLastError();
-        RAFT_LOG_DEBUG("gpipnn: L2 carve-out of %ld bytes refused (%s); running without it",
-                       static_cast<long>(window),
-                       cudaGetErrorString(limit_err));
-        return;
-      }
-      prior_limit_ = prior_limit;
-      set_limit_   = static_cast<size_t>(window);
-      owns_limit_  = true;
-    }
+    // The carve-out is device-wide and other windows may be open on other streams; see
+    // `l2_carveout`.
+    if (!l2_carveout::acquire(device, static_cast<size_t>(window))) { return; }
+    device_     = device;
+    owns_limit_ = true;
 
     // Saved so a window the caller set for its own reasons survives this guard.
     const auto prior_err =
@@ -357,30 +420,19 @@ class persisting_l2_window {
   auto operator=(persisting_l2_window&&) -> persisting_l2_window&      = delete;
 
  private:
-  /**
-   * Puts the device-wide carve-out back, but only if it still holds this guard's value.
-   *
-   * Also reached from the destructor, so a failure is reported and left pending for whatever the
-   * caller does next rather than raised or swallowed here. A failed read leaves `current` at 0,
-   * which never matches the nonzero `set_limit_`, so the rollback is skipped on its own.
-   */
-  void restore_limit()
+  /** Unregisters from the shared carve-out; reached from the destructor, so it does not throw. */
+  void restore_limit() noexcept
   {
     if (!owns_limit_) { return; }
-    owns_limit_    = false;
-    size_t current = 0;
-    RAFT_CUDA_TRY_NO_THROW(cudaDeviceGetLimit(&current, cudaLimitPersistingL2CacheSize));
-    // Anything else means a concurrent build raised it further and is still relying on it.
-    if (current != set_limit_) { return; }
-    RAFT_CUDA_TRY_NO_THROW(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, prior_limit_));
+    owns_limit_ = false;
+    l2_carveout::release(device_);
   }
 
   cudaStream_t stream_ = nullptr;
   cudaStreamAttrValue prior_attr_{};
-  size_t prior_limit_ = 0;
-  size_t set_limit_   = 0;
-  bool owns_limit_    = false;
-  bool active_        = false;
+  int device_      = 0;
+  bool owns_limit_ = false;
+  bool active_     = false;
 };
 
 /** Returns the working-set budget in bytes, used to bound how many segments run at once. */
@@ -519,6 +571,11 @@ inline auto plan_batches(const std::vector<segment>& segments,
  * @param[out] out_cand_slots optional [total_queries, k] position of the selected candidate
  *             within `cand_ids`. Two segments can name the same point as a candidate, so this
  *             is what distinguishes "leader X of bucket A" from "leader X of bucket B".
+ * @param[in] mr device memory resource the batched path's temporaries come from
+ * @param[in] salt_ids optional id each row of `dataset` is known by outside this call. Ties
+ *            between candidates are broken by a hash of the query's id, so a caller that holds
+ *            only some rows, at positions of their own, passes their global ids here to break
+ *            ties exactly as a whole-dataset call would.
  */
 inline void segmented_topk(
   raft::resources const& res,
@@ -532,7 +589,9 @@ inline void segmented_topk(
   raft::device_matrix_view<id_t, int64_t, raft::row_major> out_ids,
   std::optional<raft::device_matrix_view<float, int64_t, raft::row_major>> out_dists,
   std::optional<raft::device_matrix_view<id_t, int64_t, raft::row_major>> out_cand_slots =
-    std::nullopt)
+    std::nullopt,
+  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  const id_t* salt_ids              = nullptr)
 {
   if (segments.empty()) { return; }
   const int64_t dim = dataset.extent(1);
@@ -577,7 +636,8 @@ inline void segmented_topk(
                            out_ids.data_handle(),
                            out_dists.has_value() ? out_dists->data_handle() : nullptr,
                            out_cand_slots.has_value() ? out_cand_slots->data_handle() : nullptr,
-                           stream);
+                           stream,
+                           salt_ids);
   }
   if (order.empty()) { return; }
 
@@ -589,12 +649,12 @@ inline void segmented_topk(
   for (size_t i = 0; i < plan.order.size(); i++) {
     h_segs[i] = to_device(segments[plan.order[i]]);
   }
-  rmm::device_uvector<segment_dev> d_segs(h_segs.size(), stream);
+  rmm::device_uvector<segment_dev> d_segs(h_segs.size(), stream, mr);
   raft::update_device(d_segs.data(), h_segs.data(), h_segs.size(), stream);
 
-  rmm::device_uvector<half> query_slab(plan.query_slab, stream);
-  rmm::device_uvector<half> cand_slab(plan.cand_slab, stream);
-  rmm::device_uvector<float> dots(plan.dots, stream);
+  rmm::device_uvector<half> query_slab(plan.query_slab, stream, mr);
+  rmm::device_uvector<half> cand_slab(plan.cand_slab, stream, mr);
+  rmm::device_uvector<float> dots(plan.dots, stream, mr);
 
   // Every batch scores into the same allocation, so one window covers the whole loop.
   const persisting_l2_window dots_window(
@@ -683,7 +743,8 @@ inline void segmented_topk(
                           k,
                           out_ids.data_handle(),
                           out_dists.has_value() ? out_dists->data_handle() : nullptr,
-                          out_cand_slots.has_value() ? out_cand_slots->data_handle() : nullptr);
+                          out_cand_slots.has_value() ? out_cand_slots->data_handle() : nullptr,
+                          salt_ids);
     };
     if (k <= 1) {
       select(std::integral_constant<int, 1>{});

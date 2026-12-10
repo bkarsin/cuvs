@@ -12,7 +12,6 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/gemm.cuh>
 #include <raft/matrix/init.cuh>
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
@@ -27,6 +26,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -87,8 +87,106 @@ struct owner_run_start {
 };
 
 /**
+ * Records sorted by owner and distance, with the hash derived from the sketches of both ends.
+ *
+ * Run `r` is owner `r`'s records, so the runs cover every row whether or not the batch brought
+ * it anything.
+ */
+struct sketch_record_source {
+  const uint64_t* keys;
+  const id_t* targets;
+  const int64_t* row_begin;
+  const float* sketches;
+  int32_t hash_bits;
+
+  [[nodiscard]] __device__ auto owner(int64_t r) const -> id_t { return static_cast<id_t>(r); }
+  [[nodiscard]] __device__ auto begin(int64_t r) const -> int64_t { return row_begin[r]; }
+  [[nodiscard]] __device__ auto end(int64_t r) const -> int64_t { return row_begin[r + 1]; }
+  [[nodiscard]] __device__ auto dist(int64_t k) const -> float { return key_dist(keys[k]); }
+  __device__ void load(int64_t k, float& d, id_t& t, uint32_t& h) const
+  {
+    d = key_dist(keys[k]);
+    t = targets[k];
+    h = 0u;
+  }
+  /** h_p(t): the sign pattern of the residual sketch. Warp-collective; lane j owns bit j. */
+  [[nodiscard]] __device__ auto hash(id_t p, id_t t, uint32_t, int32_t lane) const -> uint32_t
+  {
+    const float* p_sketch = sketches + static_cast<int64_t>(p) * hash_bits;
+    const float* t_sketch = sketches + static_cast<int64_t>(t) * hash_bits;
+    const bool bit        = lane < hash_bits && (t_sketch[lane] - p_sketch[lane]) > 0.0f;
+    return __ballot_sync(0xffffffffu, bit) & ((1u << hash_bits) - 1u);
+  }
+};
+
+/** Records that already carry their hash, in runs of one owner each, distance-ascending. */
+struct hashed_record_source {
+  const id_t* run_owner;
+  const int64_t* run_begin;
+  const float* dists;
+  const id_t* ids;
+  const uint16_t* hashes;
+
+  [[nodiscard]] __device__ auto owner(int64_t r) const -> id_t { return run_owner[r]; }
+  [[nodiscard]] __device__ auto begin(int64_t r) const -> int64_t { return run_begin[r]; }
+  [[nodiscard]] __device__ auto end(int64_t r) const -> int64_t { return run_begin[r + 1]; }
+  [[nodiscard]] __device__ auto dist(int64_t k) const -> float { return dists[k]; }
+  __device__ void load(int64_t k, float& d, id_t& t, uint32_t& h) const
+  {
+    d = dists[k];
+    t = ids[k];
+    h = hashes[k];
+  }
+  [[nodiscard]] __device__ auto hash(id_t, id_t, uint32_t h, int32_t) const -> uint32_t
+  {
+    return h;
+  }
+};
+
+/** Writes each run into its owner's reservoir row, merging with what the row already holds. */
+struct reservoir_sink {
+  id_t* ids;
+  float* dists;
+  uint16_t* hashes;
+  uint32_t* counts;
+  int64_t l_max;
+
+  [[nodiscard]] __device__ auto row(int64_t, id_t p) const -> int64_t
+  {
+    return static_cast<int64_t>(p) * l_max;
+  }
+  [[nodiscard]] __device__ auto held(int64_t, id_t p) const -> int32_t
+  {
+    return static_cast<int32_t>(counts[p]);
+  }
+  __device__ void set_count(int64_t, id_t p, int32_t c) const
+  {
+    counts[p] = static_cast<uint32_t>(c);
+  }
+};
+
+/**
+ * Reduces each run on its own, as if merged into an empty reservoir, writing the survivors over
+ * the head of the run's own span. A run never keeps more entries than it has, so the span fits.
+ */
+struct run_sink {
+  id_t* ids;
+  float* dists;
+  uint16_t* hashes;
+  uint32_t* counts;
+  const int64_t* run_begin;
+
+  [[nodiscard]] __device__ auto row(int64_t r, id_t) const -> int64_t { return run_begin[r]; }
+  [[nodiscard]] __device__ auto held(int64_t, id_t) const -> int32_t { return 0; }
+  __device__ void set_count(int64_t r, id_t, int32_t c) const
+  {
+    counts[r] = static_cast<uint32_t>(c);
+  }
+};
+
+/**
  * Merges one batch of an owner's distance-sorted candidate run into its bounded reservoir,
- * one warp per row.
+ * one warp per run.
  *
  * Independent of traversal order, what HashPrune computes is
  *
@@ -111,34 +209,35 @@ struct owner_run_start {
  * eight bytes, on the loop's dependency chain. Loading 32 consecutive entries coalesced and
  * reading entry `j` back with `__shfl_sync` shortens that chain, which is the only lever this
  * kernel has: it is latency bound, one 32-thread block per row against a 24-block-per-SM cap.
+ *
+ * `Source` supplies the runs and their records, and the hash of each (see
+ * `sketch_record_source`); `Sink` says where a run's result goes and what it starts from (see
+ * `reservoir_sink`). The in-core merge, the per-batch reduction and the merge of reduced batches
+ * are this one kernel, so they cannot disagree on which candidate a bucket keeps.
  */
-RAFT_KERNEL hash_prune_merge_kernel(const uint64_t* __restrict__ keys,
-                                    const id_t* __restrict__ targets,
-                                    const int64_t* __restrict__ row_begin,
-                                    const float* __restrict__ sketches,
-                                    int64_t n_rows,
-                                    int32_t hash_bits,
-                                    int64_t l_max,
-                                    id_t* __restrict__ acc_ids,
-                                    float* __restrict__ acc_dists,
-                                    uint16_t* __restrict__ acc_hashes,
-                                    uint32_t* __restrict__ acc_counts)
+template <typename Source, typename Sink>
+RAFT_KERNEL hash_prune_merge_kernel(
+  Source src, Sink sink, int64_t n_runs, int32_t hash_bits, int64_t l_max)
 {
-  const int64_t p = blockIdx.x;
-  if (p >= n_rows) { return; }
+  const int64_t r = blockIdx.x;
+  if (r >= n_runs) { return; }
   const int32_t lane = static_cast<int32_t>(threadIdx.x);
 
-  const int64_t begin = row_begin[p];
-  const int64_t end   = row_begin[p + 1];
+  const id_t p        = src.owner(r);
+  const int64_t begin = src.begin(r);
+  const int64_t end   = src.end(r);
   if (begin >= end) { return; }  // this batch brought nothing for this row
 
-  const int64_t row  = p * l_max;
-  const int32_t held = static_cast<int32_t>(acc_counts[p]);
+  id_t* __restrict__ acc_ids        = sink.ids;
+  float* __restrict__ acc_dists     = sink.dists;
+  uint16_t* __restrict__ acc_hashes = sink.hashes;
+  const int64_t row                 = sink.row(r, p);
+  const int32_t held                = sink.held(r, p);
 
   // The inputs are ascending, so if the farthest existing entry is nearer than the batch's nearest
   // candidate, there is no need to merge. This keeps the per-batch cost proportional to the
   // number of records received rather than to the reservoir depth and the batch count.
-  if (held >= l_max && !(key_dist(keys[begin]) < acc_dists[row + l_max - 1])) { return; }
+  if (held >= l_max && !(src.dist(begin) < acc_dists[row + l_max - 1])) { return; }
 
   extern __shared__ uint32_t smem[];
   const int32_t n_words = ((1 << hash_bits) + 31) / 32;
@@ -152,22 +251,22 @@ RAFT_KERNEL hash_prune_merge_kernel(const uint64_t* __restrict__ keys,
   }
   __syncwarp();
 
-  const float* p_sketch = sketches + p * hash_bits;
-  int32_t count         = 0;
-  int32_t j             = 0;      // cursor over the entries the row already holds
-  int64_t i             = begin;  // cursor over this batch's run
+  int32_t count = 0;
+  int32_t j     = 0;      // cursor over the entries the row already holds
+  int64_t i     = begin;  // cursor over this batch's run
 
   // The loaded window of each stream: lane `x` holds the entry at `base + x`. Every read below
   // is guarded by the same bound the unwindowed loads had -- `k < held` against a reservoir of
-  // `l_max`, and `k < end` against `end <= records.n_valid` -- so the windows touch nothing the
+  // `l_max`, and `k < end` against the run's end -- so the windows touch nothing the
   // element-at-a-time form did not.
   int32_t held_base  = -1;
   float held_dist    = 0.0f;
   uint32_t held_hash = 0u;
   id_t held_id       = 0u;
   int64_t rec_base   = -1;
-  uint64_t rec_key   = 0u;
+  float rec_dist     = 0.0f;
   id_t rec_target    = 0u;
+  uint32_t rec_hash  = 0u;
 
   while (count < l_max && (j < held || i < end)) {
     if (j < held) {
@@ -186,16 +285,20 @@ RAFT_KERNEL hash_prune_merge_kernel(const uint64_t* __restrict__ keys,
       if (base != rec_base) {
         rec_base        = base;
         const int64_t k = begin + base + lane;
-        const bool in   = k < end;
-        rec_key         = in ? keys[k] : kInvalidKey;
-        rec_target      = in ? targets[k] : kInvalidId;
+        if (k < end) {
+          src.load(k, rec_dist, rec_target, rec_hash);
+        } else {
+          rec_dist   = 0.0f;
+          rec_target = kInvalidId;
+          rec_hash   = 0u;
+        }
       }
     }
     const float cur_dist = j < held ? __shfl_sync(0xffffffffu, held_dist, j & 31) : 0.0f;
-    const uint64_t cur_key =
-      i < end ? __shfl_sync(0xffffffffu, rec_key, static_cast<int>((i - begin) & 31)) : 0u;
+    const float cur_rec =
+      i < end ? __shfl_sync(0xffffffffu, rec_dist, static_cast<int>((i - begin) & 31)) : 0.0f;
 
-    const bool take_held = (i >= end) || (j < held && cur_dist <= key_dist(cur_key));
+    const bool take_held = (i >= end) || (j < held && cur_dist <= cur_rec);
 
     if (take_held) {
       const uint32_t hash = __shfl_sync(0xffffffffu, held_hash, j & 31);
@@ -219,15 +322,14 @@ RAFT_KERNEL hash_prune_merge_kernel(const uint64_t* __restrict__ keys,
       continue;
     }
 
-    const id_t t  = __shfl_sync(0xffffffffu, rec_target, static_cast<int>((i - begin) & 31));
-    const float d = key_dist(cur_key);
+    const int src_lane    = static_cast<int>((i - begin) & 31);
+    const id_t t          = __shfl_sync(0xffffffffu, rec_target, src_lane);
+    const uint32_t loaded = __shfl_sync(0xffffffffu, rec_hash, src_lane);
+    const float d         = cur_rec;
     i++;
-    if (t == static_cast<id_t>(p)) { continue; }
+    if (t == p) { continue; }
 
-    // h_p(t): the sign pattern of the residual sketch. Lane j owns bit j.
-    const float* t_sketch = sketches + static_cast<int64_t>(t) * hash_bits;
-    const bool bit        = lane < hash_bits && (t_sketch[lane] - p_sketch[lane]) > 0.0f;
-    const uint32_t hash   = __ballot_sync(0xffffffffu, bit) & ((1u << hash_bits) - 1u);
+    const uint32_t hash = src.hash(p, t, loaded, lane);
 
     const uint32_t word = hash >> 5;
     const uint32_t mask = 1u << (hash & 31u);
@@ -248,7 +350,124 @@ RAFT_KERNEL hash_prune_merge_kernel(const uint64_t* __restrict__ keys,
     acc_dists[row + x]  = out_dists[x];
     acc_hashes[row + x] = out_hashes[x];
   }
-  if (lane == 0) { acc_counts[p] = static_cast<uint32_t>(count); }
+  if (lane == 0) { sink.set_count(r, p, count); }
+}
+
+/** Shared memory the merge kernel needs: one hash bitmap plus the staged reservoir. */
+inline auto hash_prune_merge_smem(int32_t hash_bits, int64_t l_max) -> size_t
+{
+  return static_cast<size_t>(((1 << hash_bits) + 31) / 32) * sizeof(uint32_t) +
+         static_cast<size_t>(l_max) * (sizeof(id_t) + sizeof(float) + sizeof(uint16_t));
+}
+
+/**
+ * Projects rows onto `hash_bits` hyperplanes, one warp per row, in a fixed summation order.
+ *
+ * A row's sketch depends on that row alone, never on which or how many rows share the launch, so
+ * a batch that sketches only its own members gets bit for bit the values a whole-dataset pass
+ * does. A GEMM cannot promise that: its blocking, and so its rounding, follows the matrix shape.
+ *
+ * @param row_ids rows of `dataset` to sketch, or nullptr for rows `[0, n_out)`
+ */
+RAFT_KERNEL sketch_rows_kernel(const half* __restrict__ dataset,
+                               const id_t* __restrict__ row_ids,
+                               int64_t n_out,
+                               int64_t dim,
+                               const half* __restrict__ planes,
+                               int32_t hash_bits,
+                               float* __restrict__ out)
+{
+  // Sixteen partial sums per lane, one per possible bit; `check_params` caps hash_bits there.
+  constexpr int kBits   = 16;
+  const int32_t lane    = static_cast<int32_t>(threadIdx.x) & 31;
+  const int64_t n_warps = static_cast<int64_t>(gridDim.x) * (blockDim.x / 32);
+  const int64_t d2      = dim / 2;
+
+  for (int64_t r = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+       r < n_out;
+       r += n_warps) {
+    const int64_t src = row_ids == nullptr ? r : static_cast<int64_t>(row_ids[r]);
+    const auto* x     = reinterpret_cast<const half2*>(dataset + src * dim);
+
+    float acc[kBits];
+#pragma unroll
+    for (int b = 0; b < kBits; b++) {
+      acc[b] = 0.0f;
+    }
+    for (int64_t c = lane; c < d2; c += 32) {
+      const float2 xv = __half22float2(x[c]);
+#pragma unroll
+      for (int b = 0; b < kBits; b++) {
+        if (b < hash_bits) {
+          const float2 pv = __half22float2(reinterpret_cast<const half2*>(planes + b * dim)[c]);
+          acc[b]          = fmaf(pv.x, xv.x, acc[b]);
+          acc[b]          = fmaf(pv.y, xv.y, acc[b]);
+        }
+      }
+    }
+
+    // Transposing reduction: each exchange sums half of a lane's values with its partner's and
+    // keeps that half, so the live values halve per step and 16 shuffles replace 16 butterflies
+    // of 5. Afterwards lanes 2b and 2b + 1 both hold bit b's total.
+#pragma unroll
+    for (int width = kBits / 2, off = 16; width >= 1; width /= 2, off /= 2) {
+      const bool upper = (lane & off) != 0;
+#pragma unroll
+      for (int i = 0; i < width; i++) {
+        const float send = upper ? acc[i] : acc[i + width];
+        const float keep = upper ? acc[i + width] : acc[i];
+        acc[i]           = keep + __shfl_xor_sync(0xffffffffu, send, off);
+      }
+    }
+    acc[0] += __shfl_xor_sync(0xffffffffu, acc[0], 1);
+    const int32_t b = lane >> 1;
+    if ((lane & 1) == 0 && b < hash_bits) { out[r * hash_bits + b] = acc[0]; }
+  }
+}
+
+/** The `hash_bits` random hyperplanes HashPrune's sketches project onto, as half rows. */
+inline auto make_sketch_planes(raft::resources const& res,
+                               int64_t dim,
+                               int32_t hash_bits,
+                               uint64_t seed) -> rmm::device_uvector<half>
+{
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  rmm::device_uvector<float> planes_f(hash_bits * dim, stream);
+  raft::random::RngState rng(seed);
+  raft::random::normal(res, rng, planes_f.data(), planes_f.size(), 0.0f, 1.0f);
+
+  rmm::device_uvector<half> planes(hash_bits * dim, stream);
+  cast_to_half(res, planes_f.data(), planes.data(), static_cast<int64_t>(planes_f.size()));
+  return planes;
+}
+
+/**
+ * Sketches `n_out` rows of `dataset` into `out` (`n_out * hash_bits` floats), taking them in the
+ * order `row_ids` lists them, or rows `[0, n_out)` when it is null.
+ */
+inline void sketch_rows(raft::resources const& res,
+                        raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+                        const id_t* row_ids,
+                        int64_t n_out,
+                        const half* planes,
+                        int32_t hash_bits,
+                        float* out)
+{
+  if (n_out == 0) { return; }
+  constexpr int kWarpsPerBlock = 8;
+  constexpr int64_t kMaxBlocks = 8192;
+  const int64_t blocks = std::min((n_out + kWarpsPerBlock - 1) / kWarpsPerBlock, kMaxBlocks);
+  raft::launch_kernel(res,
+                      blocks,
+                      kWarpsPerBlock * 32,
+                      sketch_rows_kernel,
+                      dataset.data_handle(),
+                      row_ids,
+                      n_out,
+                      dataset.extent(1),
+                      planes,
+                      hash_bits,
+                      out);
 }
 
 /**
@@ -257,6 +476,8 @@ RAFT_KERNEL hash_prune_merge_kernel(const uint64_t* __restrict__ keys,
  * HashPrune uses the sign pattern of the difference of two sketches as a locality-sensitive
  * hash of the direction from a point to a candidate, so that candidates clustered in the same
  * direction collapse to one entry and the reservoir spreads over the sphere.
+ *
+ * See `sketch_rows_kernel` for why this is not a GEMM.
  */
 inline auto compute_sketches(raft::resources const& res,
                              raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
@@ -265,33 +486,9 @@ inline auto compute_sketches(raft::resources const& res,
 {
   auto stream          = raft::resource::get_cuda_stream(res).get();
   const int64_t n_rows = dataset.extent(0);
-  const int64_t dim    = dataset.extent(1);
-
-  rmm::device_uvector<float> planes_f(hash_bits * dim, stream);
-  raft::random::RngState rng(seed);
-  raft::random::normal(res, rng, planes_f.data(), planes_f.size(), 0.0f, 1.0f);
-
-  rmm::device_uvector<half> planes(hash_bits * dim, stream);
-  cast_to_half(res, planes_f.data(), planes.data(), static_cast<int64_t>(planes_f.size()));
-
+  auto planes          = make_sketch_planes(res, dataset.extent(1), hash_bits, seed);
   rmm::device_uvector<float> sketches(n_rows * hash_bits, stream);
-  const float alpha = 1.0f;
-  const float beta  = 0.0f;
-  raft::linalg::gemm(res,
-                     true,
-                     false,
-                     hash_bits,
-                     static_cast<int>(n_rows),
-                     static_cast<int>(dim),
-                     &alpha,
-                     planes.data(),
-                     static_cast<int>(dim),
-                     dataset.data_handle(),
-                     static_cast<int>(dim),
-                     &beta,
-                     sketches.data(),
-                     hash_bits,
-                     stream);
+  sketch_rows(res, dataset, nullptr, n_rows, planes.data(), hash_bits, sketches.data());
   return sketches;
 }
 
@@ -337,25 +534,22 @@ inline void hash_prune_merge(raft::resources const& res,
                       owner_keys + (n_rows + 1),
                       row_begin.data());
 
-  // One hash bitmap plus the staged reservoir, per block.
-  const size_t smem =
-    static_cast<size_t>(((1 << hash_bits) + 31) / 32) * sizeof(uint32_t) +
-    static_cast<size_t>(l_max) * (sizeof(id_t) + sizeof(float) + sizeof(uint16_t));
-  raft::launch_kernel({res, smem},
+  const sketch_record_source src{records.keys.data(),
+                                 records.targets.data(),
+                                 row_begin.data(),
+                                 sketches.data_handle(),
+                                 hash_bits};
+  const reservoir_sink sink{
+    acc.ids.data(), acc.dists.data(), acc.hashes.data(), acc.counts.data(), l_max};
+  raft::launch_kernel({res, hash_prune_merge_smem(hash_bits, l_max)},
                       n_rows,
                       32,
-                      hash_prune_merge_kernel,
-                      records.keys.data(),
-                      records.targets.data(),
-                      row_begin.data(),
-                      sketches.data_handle(),
+                      hash_prune_merge_kernel<sketch_record_source, reservoir_sink>,
+                      src,
+                      sink,
                       n_rows,
                       hash_bits,
-                      l_max,
-                      acc.ids.data(),
-                      acc.dists.data(),
-                      acc.hashes.data(),
-                      acc.counts.data());
+                      l_max);
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

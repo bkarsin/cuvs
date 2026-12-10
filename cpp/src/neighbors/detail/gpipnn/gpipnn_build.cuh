@@ -9,12 +9,16 @@
 #include "direct_edge_prune.cuh"
 #include "hash_prune.cuh"
 #include "leaf.cuh"
+#include "out_of_core/back_half.cuh"
+#include "out_of_core/bucket_batch.cuh"
+#include "out_of_core/round0_carve.cuh"
 #include "partition.cuh"
 #include "segmented_topk.cuh"
 
 #include <cuvs/neighbors/gpipnn.hpp>
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/dry_run_flag.hpp>
@@ -27,33 +31,84 @@
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <type_traits>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 /**
- * Leaf members one range may carry so the candidate buffer stays inside its budget.
+ * Everything `build_graph` does after ball carving: the leaf join and HashPrune over batches of
+ * leaves, the prune order, and DirectEdgePrune, consuming `leaves`.
  *
- * A member emits `leaf_degree` selected neighbours, each becoming a forward and a reverse record
- * of `sizeof(key) + sizeof(target)` bytes, and the radix sort needs a second buffer of the same
- * size. Never returns less than 1, so a single oversized leaf still makes progress.
+ * Separate so that leaves carved some other way, such as from an out-of-core round 0, finish the
+ * build exactly as carved ones do.
  */
-inline auto leaf_batch_max_members(const index_params& params, int64_t n_rows, int64_t leaf_degree)
-  -> int64_t
+inline void build_graph_from_leaves(
+  raft::resources const& res,
+  const index_params& params,
+  raft::device_matrix_view<const half, int64_t, raft::row_major> scoring_view,
+  raft::device_vector_view<const float, int64_t> norms_view,
+  runs& leaves,
+  raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
 {
-  // Candidate buffer budget per row when `index_params::leaf_batch_mib` is left on auto, with a
-  // floor and ceiling on the result: one batch for small builds, a bounded reservation for large.
-  constexpr int64_t kAutoLeafBatchBytesPerRow = 256;
-  constexpr int64_t kMinLeafBatchBytes        = int64_t{512} << 20;
-  constexpr int64_t kMaxLeafBatchBytes        = int64_t{6} << 30;
+  auto stream          = raft::resource::get_cuda_stream(res).get();
+  const int64_t n_rows = scoring_view.extent(0);
 
-  const int64_t budget =
-    params.leaf_batch_mib > 0
-      ? static_cast<int64_t>(params.leaf_batch_mib) << 20
-      : std::clamp(n_rows * kAutoLeafBatchBytesPerRow, kMinLeafBatchBytes, kMaxLeafBatchBytes);
-  const int64_t per_member =
-    leaf_degree * 2 * static_cast<int64_t>(sizeof(uint64_t) + sizeof(id_t)) * 2;
-  return std::max<int64_t>(1, budget / per_member);
+  // The paper picks top-2 while we use default of 4 which we found to be better empirically.
+  const auto leaf_degree = static_cast<int64_t>(params.leaf_degree);
+  const auto hash_bits   = static_cast<int32_t>(params.hash_bits);
+
+  auto sketches = compute_sketches(res, scoring_view, hash_bits, params.seed + 7);
+  auto sketches_view =
+    raft::make_device_vector_view<const float, int64_t>(sketches.data(), n_rows * hash_bits);
+  auto acc = make_accumulator(res, n_rows, params.max_candidates);
+  rmm::device_uvector<int64_t> row_begin(n_rows + 1, stream);
+
+  // Leaves are packed into ranges by member count, since that is what the record array is
+  // proportional to. A single leaf always forms a range on its own if it has to, so the loop
+  // makes progress whatever the budget.
+  const int64_t max_members = leaf_batch_max_members(params, n_rows, leaf_degree);
+
+  int64_t n_batches = 0;
+  int64_t n_records = 0;
+  for (int64_t lo = 0; lo < leaves.count();) {
+    int64_t hi      = lo;
+    int64_t members = 0;
+    while (hi < leaves.count() && (hi == lo || members + leaves.size_of(hi) <= max_members)) {
+      members += leaves.size_of(hi);
+      hi++;
+    }
+    auto records = leaf_pick_range(res, scoring_view, norms_view, leaves, leaf_degree, lo, hi);
+    n_records += records.n_valid;
+    hash_prune_merge(res, sketches_view, records, params, row_begin, acc);
+    lo = hi;
+    n_batches++;
+  }
+  RAFT_LOG_DEBUG("gpipnn: %ld candidate edge records over %ld leaf batches (<= %ld members each)",
+                 n_records,
+                 n_batches,
+                 max_members);
+
+  // The prune's row order is the last thing the partition is needed for. See `build_prune_order`
+  // for details.
+  auto prune_order = build_prune_order(res, leaves, n_rows);
+
+  // Nothing below reads the partition, the sketches, the owner bounds or the per-entry hashes.
+  leaves.members.resize(0, stream);
+  leaves.members.shrink_to_fit(stream);
+  sketches.resize(0, stream);
+  sketches.shrink_to_fit(stream);
+  row_begin.resize(0, stream);
+  row_begin.shrink_to_fit(stream);
+  acc.release_hashes(stream);
+
+  direct_edge_prune(
+    res,
+    acc,
+    params,
+    graph,
+    static_cast<int64_t>(prune_order.size()) == n_rows ? prune_order.data() : nullptr);
 }
 
 /**
@@ -178,60 +233,167 @@ void build_graph(raft::resources const& res,
     stats.merged_runs,
     stats.oversized_left);
 
-  // The paper picks top-2 while we use default of 4 which we found to be better empirically.
-  const auto leaf_degree = static_cast<int64_t>(params.leaf_degree);
-  const auto hash_bits   = static_cast<int32_t>(params.hash_bits);
+  build_graph_from_leaves(res, params, scoring_view, norms_view, leaves, graph);
+}
 
-  auto sketches = compute_sketches(res, scoring_view, hash_bits, params.seed + 7);
-  auto sketches_view =
-    raft::make_device_vector_view<const float, int64_t>(sketches.data(), n_rows * hash_bits);
-  auto acc = make_accumulator(res, n_rows, params.max_candidates);
-  rmm::device_uvector<int64_t> row_begin(n_rows + 1, stream);
+/**
+ * Builds a GPiPNN proximity graph over a dataset in host memory, into a graph in host memory.
+ *
+ * Round 0 of ball carving streams the rows from the host a chunk at a time on out-of-core workers
+ * (`ooc_round0`), converting each chunk to the fp16 scoring operand on the device and copying it
+ * back to host memory. The rest of the carve and the leaf join then run a group of top-level
+ * buckets at a time, staging only that group's rows (see `build_graph_bucket_batched`), and
+ * HashPrune's reservoirs and the graph live in host memory. Nothing on the device is sized by the
+ * dataset but the staged prune's per-point row map.
+ *
+ * Host memory holds the operand, `n_rows * dim * 2` bytes unless the dataset is half under L2 and
+ * so is the operand already, besides the reservoirs and the graph.
+ *
+ * The graph is the one `build_graph` gives for the same rows on the device. Float rows under L2
+ * are scaled chunk by chunk unless `dataset_max_abs` asserts the peak; either way the operand is
+ * converted at the dataset's global scale, as `build_graph` converts it.
+ */
+/** Where a host-dataset build's time went. */
+struct host_build_stats {
+  double round0_ms = 0.0;
+  bucket_batch_stats bucket;
+  double wall_ms = 0.0;
+};
 
-  // Leaves are packed into ranges by member count, since that is what the record array is
-  // proportional to. A single leaf always forms a range on its own if it has to, so the loop
-  // makes progress whatever the budget.
-  const int64_t max_members = leaf_batch_max_members(params, n_rows, leaf_degree);
+template <typename DataT>
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<id_t, int64_t, raft::row_major> graph,
+                 host_build_stats* stats = nullptr)
+{
+  const auto wall_start = std::chrono::steady_clock::now();
+  static_assert(std::is_same_v<DataT, float> || std::is_same_v<DataT, half> ||
+                  std::is_same_v<DataT, int8_t> || std::is_same_v<DataT, uint8_t>,
+                "gpipnn: only float, half, int8 and uint8 datasets are supported");
+  const auto arch_problem = gpipnn_arch_problem();
+  RAFT_EXPECTS(arch_problem.empty(), "%s", arch_problem.c_str());
 
-  int64_t n_batches = 0;
-  int64_t n_records = 0;
-  for (int64_t lo = 0; lo < leaves.count();) {
-    int64_t hi      = lo;
-    int64_t members = 0;
-    while (hi < leaves.count() && (hi == lo || members + leaves.size_of(hi) <= max_members)) {
-      members += leaves.size_of(hi);
-      hi++;
+  const int64_t n_rows = dataset.extent(0);
+  const int64_t dim    = dataset.extent(1);
+  check_params(params, n_rows, dim, graph);
+  auto stream       = raft::resource::get_cuda_stream(res).get();
+  const bool cosine = params.metric == cuvs::distance::DistanceType::CosineExpanded;
+  const bool dry    = raft::resource::get_dry_run_flag(res);
+
+  // A dataset that fits in one leaf has no round 0 to stream; it is small enough to build whole on
+  // the device.
+  if (n_rows <= static_cast<int64_t>(params.max_leaf_size)) {
+    rmm::device_uvector<DataT> on_device(n_rows * dim, stream);
+    rmm::device_uvector<id_t> on_device_graph(n_rows * graph.extent(1), stream);
+    if (!dry) {
+      raft::update_device(on_device.data(), dataset.data_handle(), n_rows * dim, stream);
     }
-    auto records = leaf_pick_range(res, scoring_view, norms_view, leaves, leaf_degree, lo, hi);
-    n_records += records.n_valid;
-    hash_prune_merge(res, sketches_view, records, params, row_begin, acc);
-    lo = hi;
-    n_batches++;
+    detail::build_graph<DataT>(res,
+                               params,
+                               raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+                                 on_device.data(), n_rows, dim),
+                               raft::make_device_matrix_view<id_t, int64_t, raft::row_major>(
+                                 on_device_graph.data(), n_rows, graph.extent(1)));
+    if (!dry) {
+      raft::update_host(
+        graph.data_handle(), on_device_graph.data(), on_device_graph.size(), stream);
+      raft::resource::sync_stream(res);
+    }
+    return;
   }
-  RAFT_LOG_DEBUG("gpipnn: %ld candidate edge records over %ld leaf batches (<= %ld members each)",
-                 n_records,
-                 n_batches,
-                 max_members);
 
-  // The prune's row order is the last thing the partition is needed for. See `build_prune_order`
-  // for details.
-  auto prune_order = build_prune_order(res, leaves, n_rows);
+  // Pinning the back half's staging and touching its host reservoirs take seconds, and neither
+  // depends on anything before HashPrune, so both start now, behind round 0 and the carve. Leaves
+  // are rarely larger than `max_leaf_size`; if one is, HashPrune pins its own staging.
+  //
+  // The reservoirs are touched by half the host's threads: enough to have them ready before the
+  // first merge, while leaving round 0 and the first group's staging the rest.
+  //
+  // The device budget the bucket groups are planned into is taken now, before anything is on the
+  // device, since it also sizes the pinned block: the largest group bounds the leaf join's batches.
+  const int64_t budget = default_bucket_budget_bytes();
+  std::optional<pinned_arena> arena;
+  std::optional<host_accumulator_prefetch> reservoirs;
+  if (!dry) {
+    arena.emplace(ooc_back_half_pinned_bytes(
+      params, n_rows, params.max_leaf_size, bucket_batch_rows(budget, dim, n_rows)));
+    reservoirs.emplace(n_rows, params.max_candidates, std::max(1, default_host_threads() / 2));
+  }
+  // The fp16 operand stays in host memory, and the device only ever holds a group of buckets'
+  // rows of it. A half dataset under L2 already is the operand; otherwise round 0 converts each
+  // chunk on the device and copies it back.
+  const bool input_is_operand = std::is_same_v<DataT, half> && !cosine;
+  host_vector<half> host_operand(input_is_operand || dry ? 0 : n_rows * dim);
+  const half* operand =
+    input_is_operand ? reinterpret_cast<const half*>(dataset.data_handle()) : host_operand.data();
+  cpu_runs round0;
+  const auto round0_start = std::chrono::steady_clock::now();
+  {
+    // Round 0's workers share half of what is free; everything they hold is released before the
+    // bucket groups are planned into what is free then.
+    size_t free_bytes = 0, total_bytes = 0;
+    RAFT_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+    constexpr int64_t kWorkers = 3;
+    const auto sizing          = size_round0(
+      params, n_rows, dim, sizeof(DataT), static_cast<int64_t>(free_bytes / 2), kWorkers);
+    auto workers = make_ooc_workers(res, sizing.n_workers, sizing.pool_bytes * sizing.n_workers);
+    round0_workspace ws(sizing.plan, workers, sizeof(DataT), !input_is_operand);
+    round0_host_source<DataT> src{dataset.data_handle(), cosine, params.dataset_max_abs, true};
+    if (!input_is_operand) { src.host_operand_out = host_operand.data(); }
+    const auto scaling = ooc_round0(params, sizing.plan, src, workers, ws, round0);
+    if (scaling.scale != 1.0f) {
+      RAFT_LOG_DEBUG(
+        "gpipnn: dataset magnitudes peak at %g, outside the range half holds usefully; "
+        "scaled by %g on the way in, which leaves the neighbour ordering unchanged",
+        static_cast<double>(scaling.peak),
+        static_cast<double>(scaling.scale));
+    }
+  }
 
-  // Nothing below reads the partition, the sketches, the owner bounds or the per-entry hashes.
-  leaves.members.resize(0, stream);
-  leaves.members.shrink_to_fit(stream);
-  sketches.resize(0, stream);
-  sketches.shrink_to_fit(stream);
-  row_begin.resize(0, stream);
-  row_begin.shrink_to_fit(stream);
-  acc.release_hashes(stream);
+  const auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+  if (stats != nullptr) { stats->round0_ms += ms_since(round0_start); }
 
-  direct_edge_prune(
-    res,
-    acc,
-    params,
-    graph,
-    static_cast<int64_t>(prune_order.size()) == n_rows ? prune_order.data() : nullptr);
+  build_graph_bucket_batched(res,
+                             params,
+                             operand,
+                             n_rows,
+                             dim,
+                             round0,
+                             graph,
+                             arena.has_value() ? &*arena : nullptr,
+                             reservoirs.has_value() ? &*reservoirs : nullptr,
+                             budget,
+                             stats != nullptr ? &stats->bucket : nullptr);
+  if (stats != nullptr) { stats->wall_ms += ms_since(wall_start); }
+}
+
+/**
+ * The host-dataset build into a device graph: built into host memory as the host-graph overload
+ * builds it, then uploaded.
+ */
+template <typename DataT>
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<id_t, int64_t, raft::row_major> graph,
+                 host_build_stats* stats = nullptr)
+{
+  check_params(params, dataset.extent(0), dataset.extent(1), graph);
+  const bool dry = raft::resource::get_dry_run_flag(res);
+  host_vector<id_t> h_graph(dry ? 0 : graph.size());
+  detail::build_graph<DataT>(res,
+                             params,
+                             dataset,
+                             raft::make_host_matrix_view<id_t, int64_t, raft::row_major>(
+                               dry ? nullptr : h_graph.data(), graph.extent(0), graph.extent(1)),
+                             stats);
+  if (dry) { return; }
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  raft::update_device(graph.data_handle(), h_graph.data(), h_graph.size(), stream);
+  raft::resource::sync_stream(res);
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

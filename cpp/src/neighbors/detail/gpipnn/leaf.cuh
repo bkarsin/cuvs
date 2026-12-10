@@ -23,6 +23,7 @@
 #include <thrust/fill.h>
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -82,6 +83,126 @@ RAFT_KERNEL emit_edge_records_kernel(const id_t* __restrict__ members,
   targets[rev] = owner;
 }
 
+/** Bytes the leaf join's candidate buffers may take per range. */
+inline auto leaf_batch_budget_bytes(const index_params& params, int64_t n_rows) -> int64_t
+{
+  // Candidate buffer budget per row when `index_params::leaf_batch_mib` is left on auto, with a
+  // floor and ceiling on the result: one batch for small builds, a bounded reservation for large.
+  constexpr int64_t kAutoLeafBatchBytesPerRow = 256;
+  constexpr int64_t kMinLeafBatchBytes        = int64_t{512} << 20;
+  constexpr int64_t kMaxLeafBatchBytes        = int64_t{6} << 30;
+
+  return params.leaf_batch_mib > 0
+           ? static_cast<int64_t>(params.leaf_batch_mib) << 20
+           : std::clamp(n_rows * kAutoLeafBatchBytesPerRow, kMinLeafBatchBytes, kMaxLeafBatchBytes);
+}
+
+/**
+ * Leaf members one range may carry so the candidate buffer stays inside its budget.
+ *
+ * A member emits `leaf_degree` selected neighbours, each becoming a forward and a reverse record
+ * of `sizeof(key) + sizeof(target)` bytes, and the radix sort needs a second buffer of the same
+ * size. Never returns less than 1, so a single oversized leaf still makes progress.
+ */
+inline auto leaf_batch_max_members(const index_params& params, int64_t n_rows, int64_t leaf_degree)
+  -> int64_t
+{
+  const int64_t per_member =
+    leaf_degree * 2 * static_cast<int64_t>(sizeof(uint64_t) + sizeof(id_t)) * 2;
+  return std::max<int64_t>(1, leaf_batch_budget_bytes(params, n_rows) / per_member);
+}
+
+/**
+ * Each member's `k` nearest leaf-mates over leaves `[leaf_begin, leaf_end)`, as `leaf_pick_range`
+ * selects them.
+ *
+ * `slots`, when requested, holds each selection's position among the range's members, which is
+ * what lets a caller find a target's per-member data without a global lookup.
+ *
+ * `salt_ids`, for leaves over a staged subset of the dataset, maps the members' positions to
+ * their global ids; see `segmented_topk`.
+ */
+struct leaf_selection {
+  /** Offset of the range's first member in `leaves.members`. */
+  int64_t base      = 0;
+  int64_t n_members = 0;
+  rmm::device_uvector<id_t> ids;
+  rmm::device_uvector<float> dists;
+  rmm::device_uvector<id_t> slots;
+
+  explicit leaf_selection(cuda::stream_ref stream)
+    : ids(0, stream), dists(0, stream), slots(0, stream)
+  {
+  }
+};
+
+inline auto leaf_range_select(
+  raft::resources const& res,
+  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+  raft::device_vector_view<const float, int64_t> norms,
+  const runs& leaves,
+  int64_t k,
+  int64_t leaf_begin,
+  int64_t leaf_end,
+  bool with_slots,
+  const id_t* salt_ids = nullptr) -> leaf_selection
+{
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  leaf_selection sel(stream);
+  if (leaf_begin >= leaf_end) { return sel; }
+
+  const int64_t base      = leaves.h_offsets[leaf_begin];
+  const int64_t n_members = leaves.h_offsets[leaf_end] - base;
+  sel.base                = base;
+  sel.n_members           = n_members;
+  if (n_members == 0) { return sel; }
+
+  // Chunk each leaf's queries so a single segment's operands and score matrix cannot exceed the
+  // L2 cache budget. Chunks of a leaf all score against the whole leaf, so the leaf size is both
+  // the candidate count and the chunk ceiling.
+  const int64_t budget = l2_cache_bytes();
+  const int64_t dim    = dataset.extent(1);
+  std::vector<segment> segments;
+  for (int64_t i = leaf_begin; i < leaf_end; i++) {
+    const int64_t begin = leaves.h_offsets[i] - base;
+    const int64_t size  = leaves.size_of(i);
+    if (size < 2) { continue; }
+    const int64_t max_chunk = std::min(max_query_chunk(budget, size, dim), size);
+    for (int64_t q = 0; q < size; q += max_chunk) {
+      segments.push_back(segment{begin + q, std::min(max_chunk, size - q), begin, size});
+    }
+  }
+
+  sel.ids.resize(n_members * k, stream);
+  sel.dists.resize(n_members * k, stream);
+  raft::matrix::fill(res,
+                     raft::make_device_vector_view<id_t, int64_t>(
+                       sel.ids.data(), static_cast<int64_t>(sel.ids.size())),
+                     kInvalidId);
+  std::optional<raft::device_matrix_view<id_t, int64_t, raft::row_major>> slots_view;
+  if (with_slots) {
+    sel.slots.resize(n_members * k, stream);
+    slots_view = raft::make_device_matrix_view<id_t, int64_t>(sel.slots.data(), n_members, k);
+  }
+
+  const id_t* members = leaves.members.data() + base;
+  auto members_view   = raft::make_device_vector_view<const id_t, int64_t>(members, n_members);
+  segmented_topk(res,
+                 dataset,
+                 norms,
+                 members_view,
+                 members_view,
+                 segments,
+                 k,
+                 true,
+                 raft::make_device_matrix_view<id_t, int64_t>(sel.ids.data(), n_members, k),
+                 raft::make_device_matrix_view<float, int64_t>(sel.dists.data(), n_members, k),
+                 slots_view,
+                 rmm::mr::get_current_device_resource_ref(),
+                 salt_ids);
+  return sel;
+}
+
 /**
  * Computes the bi-directed 2-NN graph inside leaves `[leaf_begin, leaf_end)` using a dense GEMM.
  *
@@ -106,47 +227,10 @@ inline auto leaf_pick_range(raft::resources const& res,
 {
   auto stream = raft::resource::get_cuda_stream(res).get();
   edge_records out(stream);
-  if (leaf_begin >= leaf_end) { return out; }
-
-  const int64_t base      = leaves.h_offsets[leaf_begin];
-  const int64_t n_members = leaves.h_offsets[leaf_end] - base;
+  auto sel = leaf_range_select(res, dataset, norms, leaves, k, leaf_begin, leaf_end, false);
+  const int64_t n_members = sel.n_members;
   if (n_members == 0) { return out; }
-
-  // Chunk each leaf's queries so a single segment's operands and score matrix cannot exceed the
-  // L2 cache budget. Chunks of a leaf all score against the whole leaf, so the leaf size is both
-  // the candidate count and the chunk ceiling.
-  const int64_t budget = l2_cache_bytes();
-  const int64_t dim    = dataset.extent(1);
-  std::vector<segment> segments;
-  for (int64_t i = leaf_begin; i < leaf_end; i++) {
-    const int64_t begin = leaves.h_offsets[i] - base;
-    const int64_t size  = leaves.size_of(i);
-    if (size < 2) { continue; }
-    const int64_t max_chunk = std::min(max_query_chunk(budget, size, dim), size);
-    for (int64_t q = 0; q < size; q += max_chunk) {
-      segments.push_back(segment{begin + q, std::min(max_chunk, size - q), begin, size});
-    }
-  }
-
-  rmm::device_uvector<id_t> sel_ids(n_members * k, stream);
-  rmm::device_uvector<float> sel_dists(n_members * k, stream);
-  raft::matrix::fill(res,
-                     raft::make_device_vector_view<id_t, int64_t>(
-                       sel_ids.data(), static_cast<int64_t>(sel_ids.size())),
-                     kInvalidId);
-
-  const id_t* members = leaves.members.data() + base;
-  auto members_view   = raft::make_device_vector_view<const id_t, int64_t>(members, n_members);
-  segmented_topk(res,
-                 dataset,
-                 norms,
-                 members_view,
-                 members_view,
-                 segments,
-                 k,
-                 true,
-                 raft::make_device_matrix_view<id_t, int64_t>(sel_ids.data(), n_members, k),
-                 raft::make_device_matrix_view<float, int64_t>(sel_dists.data(), n_members, k));
+  const id_t* members = leaves.members.data() + sel.base;
 
   const int64_t n_slots = n_members * k * 2;
   out.keys.resize(n_slots, stream);
@@ -158,8 +242,8 @@ inline auto leaf_pick_range(raft::resources const& res,
                       threads,
                       emit_edge_records_kernel,
                       members,
-                      sel_ids.data(),
-                      sel_dists.data(),
+                      sel.ids.data(),
+                      sel.dists.data(),
                       n_members,
                       k,
                       out.keys.data(),
