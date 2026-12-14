@@ -342,13 +342,10 @@ private:
         total_slots += 1;
         continue;
       }
-      // Overlap multiplies the member count by `fanout`
-      int64_t n_sub =
-        (size * fanout + context_.config.target_size - 1) / context_.config.target_size;
-      n_sub         = std::clamp<int64_t>(n_sub, fanout, max_sub);
-      p.is_split    = true;
-      p.slot_count  = n_sub;
-      total_slots += n_sub;
+      const int64_t n_leaders = context_.leaders.extent(0);
+      p.is_split              = true;
+      p.slot_count            = n_leaders;
+      total_slots += n_leaders;
     }
     RAFT_EXPECTS(total_slots < static_cast<int64_t>(kInvalidId),
                 "gpipnn: partition produced too many buckets to address with a 32-bit id");
