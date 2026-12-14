@@ -22,6 +22,8 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/util/pow2_utils.cuh>
 
+#include <rmm/resource_ref.hpp>
+
 #include <optional>
 #include <tuple>
 #include <variant>

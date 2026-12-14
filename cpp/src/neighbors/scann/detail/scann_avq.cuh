@@ -30,6 +30,8 @@
 #include <raft/matrix/diagonal.cuh>
 #include <raft/matrix/init.cuh>
 
+#include <rmm/resource_ref.hpp>
+
 #include "scann_common.cuh"
 
 namespace cuvs::neighbors::experimental::scann::detail {

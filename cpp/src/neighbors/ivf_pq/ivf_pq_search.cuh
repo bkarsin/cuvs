@@ -39,6 +39,7 @@
 #include <raft/util/vectorized.cuh>
 
 #include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_fp16.h>

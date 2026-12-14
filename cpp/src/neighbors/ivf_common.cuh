@@ -14,6 +14,8 @@
 #include <raft/linalg/map.cuh>
 #include <raft/matrix/detail/select_warpsort.cuh>  // matrix::detail::select::warpsort::warp_sort_distributed
 
+#include <rmm/resource_ref.hpp>
+
 #include <vector>
 
 namespace cuvs::neighbors::ivf::detail {

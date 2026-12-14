@@ -20,6 +20,7 @@
 #include <raft/util/warp_primitives.cuh>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <algorithm>
 #include <mutex>

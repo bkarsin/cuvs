@@ -24,6 +24,8 @@
 #include <raft/matrix/slice.cuh>
 #include <raft/random/rng.cuh>
 
+#include <rmm/resource_ref.hpp>
+
 #include "scann_avq.cuh"
 #include "scann_common.cuh"
 #include "scann_quantize.cuh"

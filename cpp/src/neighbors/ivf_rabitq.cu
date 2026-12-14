@@ -17,6 +17,8 @@
 #include <raft/matrix/sample_rows.cuh>
 #include <raft/util/cudart_utils.hpp>
 
+#include <rmm/resource_ref.hpp>
+
 namespace cuvs::neighbors::ivf_rabitq {
 
 namespace detail {

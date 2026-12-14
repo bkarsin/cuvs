@@ -16,6 +16,8 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resources.hpp>
 
+#include <rmm/resource_ref.hpp>
+
 namespace cuvs::neighbors::ivf_pq::detail {
 
 template <uint32_t BlockSize, uint32_t PqBits, typename IdxT>
