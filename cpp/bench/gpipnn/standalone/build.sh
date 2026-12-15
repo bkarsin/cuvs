@@ -15,19 +15,22 @@ CONDA_TARGETS="${CONDA_PREFIX}/targets/x86_64-linux/include"
 OUTPUT="${BUILD_DIR}/gpipnn_standalone"
 
 DEP_INCLUDES=()
-for path in \
-  "${DEPS}/rmm-src/cpp/include" \
-  "${DEPS}/rmm-build/include" \
-  "${DEPS}/raft-src/cpp/include" \
-  "${DEPS}/raft-build/include"; do
-  [[ -d "${path}" ]] && DEP_INCLUDES+=(-I"${path}")
-done
+if [[ ! -d "${CONDA_PREFIX}/include/rmm" ]]; then
+  for path in "${DEPS}/rmm-src/cpp/include" "${DEPS}/rmm-build/include"; do
+    [[ -d "${path}" ]] && DEP_INCLUDES+=(-I"${path}")
+  done
+fi
+if [[ ! -d "${CONDA_PREFIX}/include/raft" ]]; then
+  for path in "${DEPS}/raft-src/cpp/include" "${DEPS}/raft-build/include"; do
+    [[ -d "${path}" ]] && DEP_INCLUDES+=(-I"${path}")
+  done
+fi
 DEP_INCLUDES+=(-isystem "${CONDA_PREFIX}/include")
 
-if [[ -d "${DEPS}/rmm-build" ]]; then
-  RMM_LIB_DIR="${DEPS}/rmm-build"
-else
+if [[ -f "${CONDA_PREFIX}/lib/librmm.so" ]]; then
   RMM_LIB_DIR="${CONDA_PREFIX}/lib"
+else
+  RMM_LIB_DIR="${DEPS}/rmm-build"
 fi
 
 echo "--- building GPiPNN standalone for ${GPIPNN_ARCH#--generate-code=}"

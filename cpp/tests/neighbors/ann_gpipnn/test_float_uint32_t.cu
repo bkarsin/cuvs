@@ -111,7 +111,8 @@ INSTANTIATE_TEST_CASE_P(AnnGpipnnWideRange,
 TEST(AnnGpipnnPartition, MergeStaysInsideOneBucket)
 {
   raft::resources res;
-  detail::runs r(raft::resource::get_cuda_stream(res));
+  detail::runs r(raft::resource::get_cuda_stream(res),
+                 raft::resource::get_workspace_resource_ref(res));
   detail::set_layout(res,
                      r,
                      /* offsets */ {0, 4, 8, 12, 16, 20},
@@ -279,6 +280,7 @@ TEST(AnnGpipnnMaxAbs, HintMatchesMeasurementAndRejectsUnderestimate)
   index_params params;
   params.graph_degree   = 32;
   params.max_candidates = 64;
+  params.gpu_buffer_size = uint64_t{256} << 20;
 
   auto build_with = [&](float max_abs) {
     auto p            = params;

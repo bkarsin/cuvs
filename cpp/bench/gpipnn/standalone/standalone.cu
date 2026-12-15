@@ -9,6 +9,7 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cuda_runtime_api.h>
@@ -264,6 +265,7 @@ auto main(int argc, char** argv) -> int
               << " at itopk " << cli.itopk << '\n';
 
     raft::resources resources;
+    raft::resource::set_workspace_to_pool_resource(resources);
     const auto stream = raft::resource::get_cuda_stream(resources).get();
     auto dataset =
       raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols);

@@ -11,6 +11,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
@@ -72,7 +73,8 @@ struct runs : run_layout {
   rmm::device_uvector<id_t> members;
   rmm::device_uvector<int64_t> offsets;
 
-  explicit runs(cuda::stream_ref stream) : members(0, stream), offsets(0, stream) {}
+  runs(cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
+    : members(0, stream, mr), offsets(0, stream, mr) {}
 };
 
 struct cpu_runs : run_layout {
@@ -164,6 +166,7 @@ inline auto run_sampling_seed(uint64_t round_seed, int64_t bucket, int64_t rank)
  *
  * Striding rather than drawing independently is simpler and guarantees distinct picks whenever the
  * leader count does not exceed the run size.
+ * A null `members` pointer denotes the identity membership [0, n_rows).
  */
 RAFT_KERNEL sample_leaders_kernel(const id_t* __restrict__ members,
                                   const run_plan* __restrict__ plan,
@@ -182,7 +185,8 @@ RAFT_KERNEL sample_leaders_kernel(const id_t* __restrict__ members,
 
   for (int64_t j = threadIdx.x; j < count; j += blockDim.x) {
     const int64_t pos         = (offset + j * stride) % size;
-    leaders[p.slot_begin + j] = members[p.member_begin + pos];
+    leaders[p.slot_begin + j] =
+      members != nullptr ? members[p.member_begin + pos] : static_cast<id_t>(p.member_begin + pos);
   }
 }
 
@@ -560,7 +564,8 @@ inline auto ball_carve(raft::resources const& res,
     (static_cast<int64_t>(params.min_leaf_size) + static_cast<int64_t>(params.max_leaf_size)) / 2;
 
   // Seed with a single run holding every point in id order.
-  runs cur(stream);
+  auto mr = raft::resource::get_workspace_resource_ref(res);
+  runs cur(stream, mr);
   cur.members.resize(n_rows, stream);
   raft::linalg::map_offset(res,
                            raft::make_device_vector_view<id_t, int64_t>(cur.members.data(), n_rows),
@@ -612,7 +617,7 @@ inline auto ball_carve(raft::resources const& res,
   const int64_t n_rounds = std::max<int64_t>(2, static_cast<int64_t>(params.max_rounds));
   for (int64_t round = 0; round < n_rounds; round++) {
     if (round >= 2 && count_oversized(cur, max_leaf) == 0) { break; }
-    runs next(stream);
+    runs next(stream, mr);
     assign_then_sort_round(res, dataset, norms, cur, config_for(round), seed_for(round), next);
     cur = std::move(next);
     if (round == 0) {

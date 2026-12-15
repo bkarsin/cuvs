@@ -117,9 +117,9 @@ gpipnn_check_env() {
   [[ -n "${CONDA_PREFIX:-}" ]] || { gpipnn_die "CONDA_PREFIX is unset -- activate the cuVS build environment first"; ok=1; }
   [[ -d "${GPIPNN_REPO}/cpp/include/cuvs" ]] || { gpipnn_die "no cuVS headers under ${GPIPNN_REPO}/cpp/include -- set GPIPNN_REPO"; ok=1; }
   [[ -f "${GPIPNN_BUILD_DIR}/libcuvs.so" ]] || { gpipnn_die "no libcuvs.so in ${GPIPNN_BUILD_DIR} -- build cuVS first, or set GPIPNN_BUILD_DIR"; ok=1; }
-  if [[ ! -d "${GPIPNN_BUILD_DIR}/_deps/rmm-build" &&
+  if [[ ! -f "${GPIPNN_BUILD_DIR}/_deps/rmm-build/librmm.so" &&
         ! -f "${CONDA_PREFIX:-}/lib/librmm.so" ]]; then
-    gpipnn_die "RMM is unavailable -- expected _deps/rmm-build or \$CONDA_PREFIX/lib/librmm.so"
+    gpipnn_die "RMM is unavailable -- expected _deps/rmm-build/librmm.so or \$CONDA_PREFIX/lib/librmm.so"
     ok=1
   fi
   [[ -n "${GPIPNN_ARCH}" ]] || { gpipnn_die "could not determine a GPU architecture -- set GPIPNN_ARCH, e.g. --generate-code=arch=compute_80,code=[sm_80]"; ok=1; }

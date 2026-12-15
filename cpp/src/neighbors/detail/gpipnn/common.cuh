@@ -12,6 +12,7 @@
 #include <raft/core/error.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/norm.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -191,11 +192,12 @@ struct finite_max_abs_op {
 inline auto finite_max_abs(raft::resources const& res, const float* data, int64_t n) -> float
 {
   auto stream = raft::resource::get_cuda_stream(res).get();
-  rmm::device_uvector<float> out(1, stream);
+  auto mr = raft::resource::get_workspace_resource_ref(res);
+  rmm::device_uvector<float> out(1, stream, mr);
   size_t bytes = 0;
   RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
     nullptr, bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
-  rmm::device_uvector<char> workspace(bytes, stream);
+  rmm::device_uvector<char> workspace(bytes, stream, mr);
   RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
     workspace.data(), bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
 

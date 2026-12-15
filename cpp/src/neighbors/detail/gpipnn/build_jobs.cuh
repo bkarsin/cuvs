@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../../core/nvtx.hpp"
 #include "../cuda_event.hpp"
 #include "common.cuh"
 #include "fused_leaf_topk.cuh"
@@ -96,6 +97,8 @@ private:
   void execute_impl(std::string_view log_prefix) override
   {
     RAFT_CUDA_TRY(cudaEventSynchronize(context_.completion_event.value()));
+    cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> finalize_range(
+      "gpipnn::ball_gather_finalize CPU work (job=%zu)", dependency_id_);
     const auto n_valid = context_.slot_begin.data()[context_.n_slots];
     if (n_valid == 0) {
       // No candidates are valid so do no work
@@ -154,7 +157,8 @@ private:
     }
     if (scoring_data_ == nullptr) {
       half_storage_.resize(n_rows * dim, compute_stream);
-      rmm::device_uvector<int> overflowed(0, compute_stream);
+      rmm::device_uvector<int> overflowed(
+        0, compute_stream, raft::resource::get_workspace_resource_ref(compute_res));
       if (normalize) {
         raft::launch_kernel(compute_res,
                             n_rows,
