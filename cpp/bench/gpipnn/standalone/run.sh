@@ -25,7 +25,7 @@ usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
           [--gpu-buffer-size BYTES]
           [--nsys] [--nsys-output PREFIX] [--gpu-metrics-frequency HZ]
 
-  --num-workers N              CPU worker threads (default: 5)
+  --num-workers N              CPU worker threads (default: 3)
   --num-cpu-buffer-slots N     pageable-host buffer slots (default: 5)
   --num-pinned-buffer-slots N  pinned-host buffer slots (default: 5)
   --num-gpu-buffer-slots N     device buffer slots (default: 3)
@@ -42,7 +42,7 @@ USE_NSYS=0
 NSYS_OUTPUT="${PWD}/gpipnn_standalone_nsys"
 GPU_METRICS_FREQUENCY=10000
 DEFAULT_PIPELINE_ARGS=(
-  --num-workers 5
+  --num-workers 3
   --num-cpu-buffer-slots 5
   --num-pinned-buffer-slots 5
   --num-gpu-buffer-slots 3

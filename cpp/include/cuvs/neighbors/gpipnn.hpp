@@ -109,7 +109,7 @@ struct index_params : cuvs::neighbors::index_params {
    */
   uint32_t leaf_batch_mib = 0;
   /** Number of CPU worker threads used by the asynchronous build pipeline. */
-  uint32_t num_workers = 5;
+  uint32_t num_workers = 3;
   /** Number of reusable pageable-host buffer slots. */
   uint32_t num_cpu_buffer_slots = 5;
   /** Number of reusable pinned-host buffer slots. */

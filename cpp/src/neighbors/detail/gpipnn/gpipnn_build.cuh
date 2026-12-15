@@ -85,7 +85,7 @@ void build_graph(raft::resources const& res,
   // **************************************************************************************************** //
   // Single-Stage Ball Carve
   // **************************************************************************************************** //
-  const int64_t init_chunks = 10;
+  const int64_t init_chunks = 5;
   const int64_t chunk_size  = n_rows / init_chunks;
   const int64_t remainder   = n_rows % init_chunks;
   std::vector<runs> initial_runs;

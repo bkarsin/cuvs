@@ -15,22 +15,23 @@ CONDA_TARGETS="${CONDA_PREFIX}/targets/x86_64-linux/include"
 OUTPUT="${BUILD_DIR}/gpipnn_standalone"
 
 DEP_INCLUDES=()
-if [[ ! -d "${CONDA_PREFIX}/include/rmm" ]]; then
+# Match libcuvs's build-tree dependencies before falling back to the Conda environment.
+if [[ -f "${DEPS}/rmm-build/librmm.so" || ! -d "${CONDA_PREFIX}/include/rmm" ]]; then
   for path in "${DEPS}/rmm-src/cpp/include" "${DEPS}/rmm-build/include"; do
     [[ -d "${path}" ]] && DEP_INCLUDES+=(-I"${path}")
   done
 fi
-if [[ ! -d "${CONDA_PREFIX}/include/raft" ]]; then
+if [[ -d "${DEPS}/raft-src/cpp/include/raft" || ! -d "${CONDA_PREFIX}/include/raft" ]]; then
   for path in "${DEPS}/raft-src/cpp/include" "${DEPS}/raft-build/include"; do
     [[ -d "${path}" ]] && DEP_INCLUDES+=(-I"${path}")
   done
 fi
 DEP_INCLUDES+=(-isystem "${CONDA_PREFIX}/include")
 
-if [[ -f "${CONDA_PREFIX}/lib/librmm.so" ]]; then
-  RMM_LIB_DIR="${CONDA_PREFIX}/lib"
-else
+if [[ -f "${DEPS}/rmm-build/librmm.so" ]]; then
   RMM_LIB_DIR="${DEPS}/rmm-build"
+else
+  RMM_LIB_DIR="${CONDA_PREFIX}/lib"
 fi
 
 echo "--- building GPiPNN standalone for ${GPIPNN_ARCH#--generate-code=}"

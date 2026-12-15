@@ -43,7 +43,7 @@ struct options {
   uint32_t k        = 10;
   uint32_t itopk    = 128;
   double min_recall = 0.9;
-  uint32_t num_workers               = 5;
+  uint32_t num_workers               = 3;
   uint32_t num_cpu_buffer_slots      = 5;
   uint32_t num_pinned_buffer_slots   = 5;
   uint32_t num_gpu_buffer_slots      = 3;
