@@ -24,7 +24,8 @@ Datasets no larger than `max_leaf_size` take the library's single-leaf device fa
 datasets stream through host staging, with chunk counts determined by the library's planner.
 The output graph stays on the GPU. Recall validation uploads the full base, reuses aligned rows,
 and creates a padded CAGRA copy only when needed; both the dataset and graph must fit in GPU memory for validation. Use
-`--skip-validation` for build-only runs without query or ground-truth files.
+`--skip-validation` to force build-only runs. If query or ground-truth files are missing,
+validation is skipped automatically with an explanatory message.
 
 Inputs are float `.fbin` matrices (two uint32 shape values followed by row-major float32 data)
 or `.fvecs` matrices. A directory can contain `base.fbin`, `query.fbin`, and
@@ -49,7 +50,8 @@ Environment overrides:
 Run `bash gpipnn_env.sh` to check build prerequisites and print resolved settings.
 `run.sh.bak` forwards to the current runner for compatibility.
 
-For a construction profile, use `--skip-validation` so the later full-dataset upload and CAGRA
-search do not obscure the streamed build. Look inside `GPiPNN host build iteration N` for the
+With `--nsys`, capture starts at the `GPiPNN build` NVTX range and stops after all build
+iterations. File loading, setup, and recall validation are excluded from the capture.
+Look inside `GPiPNN host build iteration N` for the
 worker streams' repeated host-to-device and device-to-host copies. The library does not add
 named NVTX ranges for individual chunks.

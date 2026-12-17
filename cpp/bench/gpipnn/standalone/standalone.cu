@@ -64,6 +64,7 @@ auto usage(std::ostream& output, const char* program) -> void
             "Build parameters default to gpipnn::index_params on this branch.\n"
             "Host input is the default; --device-data uploads the base before construction.\n"
             "Recall validation requires the dataset and graph to fit on the GPU;\n"
+            "it is skipped automatically if query or ground-truth files are missing.\n"
             "use --skip-validation for build-only runs. Ground truth must match --metric.\n";
 }
 
@@ -210,7 +211,7 @@ auto resolve_companion(const std::filesystem::path& directory,
     const auto candidate = directory / name;
     if (std::filesystem::is_regular_file(candidate)) { return candidate; }
   }
-  throw std::runtime_error("required validation file is missing under " + directory.string());
+  return {};
 }
 
 template <typename T>
@@ -287,7 +288,7 @@ auto main(int argc, char** argv) -> int
   try {
     namespace gpipnn = cuvs::neighbors::experimental::gpipnn;
 
-    const auto cli          = parse_options(argc, argv);
+    auto cli                = parse_options(argc, argv);
     const auto dataset_path = resolve_dataset(cli.dataset);
     const auto directory    = dataset_path.parent_path();
     auto host               = read_matrix<float>(dataset_path);
@@ -313,14 +314,20 @@ auto main(int argc, char** argv) -> int
                                                  "groundtruth.ivecs",
                                                  "gist_groundtruth.ivecs",
                                                  "sift_groundtruth.ivecs"});
-      queries               = read_matrix<float>(query_path);
-      truth                 = read_matrix<int32_t>(truth_path);
-      if (queries.cols != host.cols) { throw std::runtime_error("base/query dimension mismatch"); }
-      if (truth.rows != queries.rows) {
-        throw std::runtime_error("ground-truth/query row-count mismatch");
-      }
-      if (truth.cols < cli.k) {
-        throw std::runtime_error("ground truth has fewer than --k columns");
+      if (query_path.empty() || truth_path.empty()) {
+        cli.validate = false;
+        std::cout << "Skipping recall validation: query or ground-truth file is missing under "
+                  << directory << '\n';
+      } else {
+        queries = read_matrix<float>(query_path);
+        truth   = read_matrix<int32_t>(truth_path);
+        if (queries.cols != host.cols) { throw std::runtime_error("base/query dimension mismatch"); }
+        if (truth.rows != queries.rows) {
+          throw std::runtime_error("ground-truth/query row-count mismatch");
+        }
+        if (truth.cols < cli.k) {
+          throw std::runtime_error("ground truth has fewer than --k columns");
+        }
       }
     }
     if (degree == 0 || degree > gpipnn::kMaxCandidates ||
@@ -363,27 +370,32 @@ auto main(int argc, char** argv) -> int
     }
 
     double total_seconds = 0.0;
-    for (uint32_t run = 1; run <= cli.runs; ++run) {
-      const std::string range_name = std::string(cli.host_data ? "GPiPNN host build iteration "
-                                                               : "GPiPNN device build iteration ") +
-                                     std::to_string(run);
-      nvtx3::scoped_range iteration_range{range_name};
-      const auto start = std::chrono::steady_clock::now();
-      if (cli.host_data) {
-        gpipnn::build_graph(
-          resources,
-          params,
-          raft::make_host_matrix_view<const float, int64_t>(host.data.data(), host.rows, host.cols),
-          graph.view());
-      } else {
-        gpipnn::build_graph(
-          resources, params, raft::make_const_mdspan(dataset.view()), graph.view());
+    {
+      // Registered strings are required by Nsight Systems' default NVTX capture matching.
+      static const nvtx3::registered_string build_range_name{"GPiPNN build"};
+      nvtx3::scoped_range build_range{build_range_name};
+      for (uint32_t run = 1; run <= cli.runs; ++run) {
+        const std::string range_name = std::string(cli.host_data ? "GPiPNN host build iteration "
+                                                                 : "GPiPNN device build iteration ") +
+                                       std::to_string(run);
+        nvtx3::scoped_range iteration_range{range_name};
+        const auto start = std::chrono::steady_clock::now();
+        if (cli.host_data) {
+          gpipnn::build_graph(
+            resources,
+            params,
+            raft::make_host_matrix_view<const float, int64_t>(host.data.data(), host.rows, host.cols),
+            graph.view());
+        } else {
+          gpipnn::build_graph(
+            resources, params, raft::make_const_mdspan(dataset.view()), graph.view());
+        }
+        raft::resource::sync_stream(resources);
+        const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        total_seconds += seconds;
+        std::cout << "run " << run << ":   " << seconds << " s\n";
       }
-      raft::resource::sync_stream(resources);
-      const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-      total_seconds += seconds;
-      std::cout << "run " << run << ":   " << seconds << " s\n";
     }
 
     double recall = 0.0;

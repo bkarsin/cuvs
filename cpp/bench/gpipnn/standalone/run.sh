@@ -27,8 +27,10 @@ usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
   --device-data              upload the full base before construction
   --skip-validation          build only; query/ground-truth files are not required
   Recall validation requires GPU space for the full dataset and graph.
+  Validation is skipped automatically if query or ground-truth files are missing.
   Ground truth must match --metric (default: l2).
   --nsys                     profile with CUDA/NVTX tracing, GPU metrics, and GPU memory usage
+                             capture only the GPiPNN build iterations
   --nsys-output PREFIX       report prefix (default: ./gpipnn_standalone_nsys)
   --gpu-metrics-frequency HZ GPU metric sampling rate (default: 10000)
 EOF
@@ -75,17 +77,20 @@ if (( USE_NSYS == 1 )); then
     echo "nsys is unavailable; install or load Nsight Systems" >&2
     exit 2
   }
-  # Keep tracing overhead low while the out-of-core builder runs host work in parallel.
+  # Capture all build iterations, excluding file loading, setup, and recall validation.
   exec nsys profile \
-    --trace=cuda,nvtx \
+    --capture-range=nvtx \
+    --nvtx-capture="GPiPNN build" \
+    --capture-range-end=stop \
     --cuda-memory-usage=true \
-    --sample=none \
-    --cpuctxsw=none \
     --gpu-metrics-devices=cuda-visible \
     --gpu-metrics-frequency="${GPU_METRICS_FREQUENCY}" \
     --force-overwrite=true \
     --output="${NSYS_OUTPUT}" \
     "${BIN}" "${PROGRAM_ARGS[@]}"
+    #--trace=cuda,nvtx \
+    #--sample=none \
+    #--cpuctxsw=none \
 fi
 
 exec "${BIN}" "${PROGRAM_ARGS[@]}"

@@ -41,6 +41,18 @@ for dim in (32, 34):
     write('query.fbin', queries, 'f')
     write('groundtruth.neighbors.ibin', truth, 'i')
 
+# Missing either companion (or both) must automatically select build-only mode.
+for missing in ('query', 'truth', 'both'):
+    root = Path(sys.argv[1]) / ('missing-' + missing)
+    root.mkdir()
+    source = Path(sys.argv[1]) / '32'
+    for name in ('base.fbin', 'query.fbin', 'groundtruth.neighbors.ibin'):
+        if name == 'query.fbin' and missing in ('query', 'both'):
+            continue
+        if name == 'groundtruth.neighbors.ibin' and missing in ('truth', 'both'):
+            continue
+        (root / name).symlink_to(source / name)
+
 # A larger build-only input exercises repeated round-zero transfers on current GPUs.
 root = Path(sys.argv[1]) / 'streaming'
 root.mkdir()
@@ -55,6 +67,12 @@ PY
 for dim in 32 34; do
   bash "${HERE}/run.sh" --dataset "${DATA_DIR}/${dim}" --degree 32 --runs 2 \
     --itopk 256 --min-recall 0.9
+done
+for missing in query truth both; do
+  output="$(bash "${HERE}/run.sh" --dataset "${DATA_DIR}/missing-${missing}" --degree 32)"
+  printf '%s\n' "${output}"
+  [[ "${output}" == *"validation: skipped"* ]]
+  [[ "${output}" == *"run 1:"* ]]
 done
 # Exercise default host input with multiple chunks and no companion files.
 bash "${HERE}/run.sh" --dataset "${DATA_DIR}/streaming/base.fbin" --degree 64 \
