@@ -19,19 +19,13 @@ usage() {
   cat <<EOF
 usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
           [--k N] [--itopk N] [--min-recall R]
-          [--num-workers N] [--num-cpu-buffer-slots N]
-          [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N]
-          [--cpu-buffer-size BYTES] [--pinned-buffer-size BYTES]
-          [--gpu-buffer-size BYTES]
+          [--num-workers N] [--num-pinned-buffer-slots N]
+          [--num-gpu-buffer-slots N]
           [--nsys] [--nsys-output PREFIX] [--gpu-metrics-frequency HZ]
 
   --num-workers N              CPU worker threads (default: 3)
-  --num-cpu-buffer-slots N     pageable-host buffer slots (default: 5)
-  --num-pinned-buffer-slots N  pinned-host buffer slots (default: 5)
-  --num-gpu-buffer-slots N     device buffer slots (default: 3)
-  --cpu-buffer-size BYTES      bytes per pageable-host slot (script default: 1 GiB)
-  --pinned-buffer-size BYTES   bytes per pinned-host slot (script default: 512 MiB)
-  --gpu-buffer-size BYTES      bytes per device slot (script default: 8 GiB)
+  --num-pinned-buffer-slots N  concurrent pinned-host resource leases (default: 5)
+  --num-gpu-buffer-slots N     concurrent device-pool leases (default: 3)
   --nsys                     profile with CUDA/NVTX tracing, GPU metrics, and GPU memory usage
   --nsys-output PREFIX       report prefix (default: ./gpipnn_standalone_nsys)
   --gpu-metrics-frequency HZ GPU metric sampling rate (default: 10000)
@@ -41,15 +35,6 @@ EOF
 USE_NSYS=0
 NSYS_OUTPUT="${PWD}/gpipnn_standalone_nsys"
 GPU_METRICS_FREQUENCY=10000
-DEFAULT_PIPELINE_ARGS=(
-  --num-workers 3
-  --num-cpu-buffer-slots 5
-  --num-pinned-buffer-slots 5
-  --num-gpu-buffer-slots 3
-  --cpu-buffer-size "$((2 ** 30))"
-  --pinned-buffer-size "$((2 ** 29))"
-  --gpu-buffer-size "$((2 ** 32))"
-)
 PROGRAM_ARGS=()
 while (( $# > 0 )); do
   case "$1" in
@@ -94,7 +79,7 @@ if (( USE_NSYS == 1 )); then
     --gpu-metrics-frequency="${GPU_METRICS_FREQUENCY}" \
     --force-overwrite=true \
     --output="${NSYS_OUTPUT}" \
-    "${BIN}" "${DEFAULT_PIPELINE_ARGS[@]}" "${PROGRAM_ARGS[@]}"
+    "${BIN}" "${PROGRAM_ARGS[@]}"
 fi
 
-exec "${BIN}" "${DEFAULT_PIPELINE_ARGS[@]}" "${PROGRAM_ARGS[@]}"
+exec "${BIN}" "${PROGRAM_ARGS[@]}"

@@ -174,8 +174,6 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     p.max_candidates = ps.max_candidates;
     p.min_leaf_size  = ps.min_leaf_size;
     p.max_leaf_size  = ps.max_leaf_size;
-    // Each pipeline slot must fit the scoring slabs and selection/sort scratch buffers.
-    p.gpu_buffer_size = uint64_t{256} << 20;
     return p;
   }
 

@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "buffers.cuh"
+#include "resource_management.cuh"
 
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -35,14 +35,14 @@ class compute_job_synchronizer {
   template <typename... Args>
   friend class compute_job;
 
-public:
+ public:
   void synchronize()
   {
     std::unique_lock<std::mutex> lock(mutex_);
     empty_.wait(lock, [this] { return num_outstanding_jobs_ == 0; });
   }
 
-private:
+ private:
   void record_start()
   {
     std::scoped_lock lock(mutex_);
@@ -67,11 +67,11 @@ private:
 
 template <typename... Args>
 class compute_job {
-public:
-  compute_job(const compute_job&) = delete;
+ public:
+  compute_job(const compute_job&)                    = delete;
   auto operator=(const compute_job&) -> compute_job& = delete;
-  compute_job(compute_job&&) = delete;
-  auto operator=(compute_job&&) -> compute_job& = delete;
+  compute_job(compute_job&&)                         = delete;
+  auto operator=(compute_job&&) -> compute_job&      = delete;
 
   virtual ~compute_job() { synchronizer_.record_end(); }
 
@@ -90,10 +90,9 @@ public:
     }
   }
 
-protected:
+ protected:
   explicit compute_job(compute_job_synchronizer& synchronizer)
-    : synchronizer_{synchronizer},
-      id_{next_compute_job_id.fetch_add(1, std::memory_order_relaxed)}
+    : synchronizer_{synchronizer}, id_{next_compute_job_id.fetch_add(1, std::memory_order_relaxed)}
   {
     synchronizer_.record_start();
   }
@@ -105,23 +104,24 @@ protected:
 };
 
 class cpu_job : public compute_job<std::string_view> {
-protected:
+ protected:
   explicit cpu_job(compute_job_synchronizer& synchronizer)
     : compute_job<std::string_view>{synchronizer}
   {
   }
 };
 
-// Every asynchronous GPU job must either synchronize itself or create a child job that waits on its
-// completion event.
-class gpu_job
-  : public compute_job<raft::resources const&,
-                       cuda::stream_ref,
-                       cuda::stream_ref,
-                       std::string_view> {
-protected:
+// Every asynchronous GPU job must either synchronize itself or create a child job before returning
+// so the synchronizer remains nonzero until its stream callback queues the child.
+class gpu_job : public compute_job<raft::resources const&,
+                                   cuda::stream_ref,
+                                   cuda::stream_ref,
+                                   cuda::stream_ref,
+                                   std::string_view> {
+ protected:
   explicit gpu_job(compute_job_synchronizer& synchronizer)
     : compute_job<raft::resources const&,
+                  cuda::stream_ref,
                   cuda::stream_ref,
                   cuda::stream_ref,
                   std::string_view>{synchronizer}
@@ -132,9 +132,9 @@ protected:
 // The queue must outlive all workers that reference it.
 template <typename JobT>
 class work_queue {
-public:
-  work_queue() = default;
-  work_queue(const work_queue&) = delete;
+ public:
+  work_queue()                                     = default;
+  work_queue(const work_queue&)                    = delete;
   auto operator=(const work_queue&) -> work_queue& = delete;
 
   [[nodiscard]] auto pop_job() -> std::unique_ptr<JobT>
@@ -148,7 +148,7 @@ public:
     return job;
   }
 
-  void push_job(std::unique_ptr<JobT> job)
+  void push_job(std::unique_ptr<JobT>&& job)
   {
     RAFT_EXPECTS(job != nullptr, "Cannot push a null job");
     {
@@ -169,7 +169,7 @@ public:
     work_queue_ready_.notify_all();
   }
 
-private:
+ private:
   std::queue<std::unique_ptr<JobT>> work_queue_;
   std::mutex work_queue_mtx_;
   std::condition_variable work_queue_ready_;
@@ -178,79 +178,5 @@ private:
 
 class cpu_work_queue final : public work_queue<cpu_job> {};
 class gpu_work_queue final : public work_queue<gpu_job> {};
-
-class test_cpu_job final : public cpu_job {
-public:
-  test_cpu_job(compute_job_synchronizer& synchronizer,
-               std::size_t dependency_id,
-               pageable_slot pageable_buffer_slot,
-               pinned_slot pinned_buffer_slot,
-               cuda_event dependency_event)
-    : cpu_job{synchronizer},
-      dependency_id_{dependency_id},
-      pageable_buffer_slot_{std::move(pageable_buffer_slot)},
-      pinned_buffer_slot_{std::move(pinned_buffer_slot)},
-      dependency_event_{std::move(dependency_event)}
-  {
-  }
-
-private:
-  void execute_impl(std::string_view log_prefix) override
-  {
-    RAFT_CUDA_TRY(cudaEventSynchronize(dependency_event_.value()));
-    log_message(log_prefix,
-                "Executing test CPU job ",
-                id_,
-                " after dependency ",
-                dependency_id_);
-  }
-
-  std::size_t dependency_id_;
-  pageable_slot pageable_buffer_slot_;
-  pinned_slot pinned_buffer_slot_;
-  cuda_event dependency_event_;
-};
-
-class test_gpu_job final : public gpu_job {
-public:
-  test_gpu_job(compute_job_synchronizer& synchronizer,
-               gpu_buffer& gpu_buffer,
-               pageable_buffer& pageable_buffer,
-               pinned_buffer& pinned_buffer,
-               cpu_work_queue& cpu_work_queue)
-    : gpu_job{synchronizer},
-      gpu_buffer_{gpu_buffer},
-      pageable_buffer_{pageable_buffer},
-      pinned_buffer_{pinned_buffer},
-      cpu_work_queue_{cpu_work_queue}
-  {
-  }
-
-private:
-  void execute_impl(raft::resources const&,
-                    cuda::stream_ref h2d_copy_stream,
-                    cuda::stream_ref d2h_copy_stream,
-                    std::string_view log_prefix) override
-  {
-    auto cpu_buffer_slot    = pageable_buffer_.get_slot();
-    auto pinned_buffer_slot = pinned_buffer_.get_slot();
-    auto& gpu_buffer_slot   = gpu_buffer_.get_slot(h2d_copy_stream);
-
-    log_message(log_prefix, "Executing test GPU job ", id_);
-    cuda_event completion_event;
-    RAFT_CUDA_TRY(cudaEventRecord(completion_event.value(), d2h_copy_stream.get()));
-    gpu_buffer_slot.event_record(d2h_copy_stream);
-    cpu_work_queue_.push_job(std::make_unique<test_cpu_job>(synchronizer_,
-                                                           id_,
-                                                           std::move(cpu_buffer_slot),
-                                                           std::move(pinned_buffer_slot),
-                                                           std::move(completion_event)));
-  }
-
-  gpu_buffer& gpu_buffer_;
-  pageable_buffer& pageable_buffer_;
-  pinned_buffer& pinned_buffer_;
-  cpu_work_queue& cpu_work_queue_;
-};
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

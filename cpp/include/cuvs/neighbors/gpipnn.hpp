@@ -110,18 +110,10 @@ struct index_params : cuvs::neighbors::index_params {
   uint32_t leaf_batch_mib = 0;
   /** Number of CPU worker threads used by the asynchronous build pipeline. */
   uint32_t num_workers = 3;
-  /** Number of reusable pageable-host buffer slots. */
-  uint32_t num_cpu_buffer_slots = 5;
-  /** Number of reusable pinned-host buffer slots. */
+  /** Maximum number of concurrent leases from the shared pinned-host memory pool. */
   uint32_t num_pinned_buffer_slots = 5;
-  /** Number of reusable device buffer slots. */
+  /** Maximum number of concurrent leases from the shared device memory pool. */
   uint32_t num_gpu_buffer_slots = 3;
-  /** Capacity of each pageable-host buffer slot, in bytes. */
-  uint64_t cpu_buffer_size = uint64_t{1} << 20;
-  /** Capacity of each pinned-host buffer slot, in bytes. */
-  uint64_t pinned_buffer_size = uint64_t{1} << 10;
-  /** Capacity of each device buffer slot, in bytes. */
-  uint64_t gpu_buffer_size = uint64_t{1} << 10;
   /**
    * Largest absolute value the dataset contains, or 0 to measure it.
    *

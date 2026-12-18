@@ -280,7 +280,6 @@ TEST(AnnGpipnnMaxAbs, HintMatchesMeasurementAndRejectsUnderestimate)
   index_params params;
   params.graph_degree   = 32;
   params.max_candidates = 64;
-  params.gpu_buffer_size = uint64_t{256} << 20;
 
   auto build_with = [&](float max_abs) {
     auto p            = params;

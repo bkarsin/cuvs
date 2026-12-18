@@ -38,18 +38,14 @@ struct matrix {
 
 struct options {
   std::string dataset;
-  uint32_t degree   = 64;
-  uint32_t runs     = 1;
-  uint32_t k        = 10;
-  uint32_t itopk    = 128;
-  double min_recall = 0.9;
-  uint32_t num_workers               = 3;
-  uint32_t num_cpu_buffer_slots      = 5;
-  uint32_t num_pinned_buffer_slots   = 5;
-  uint32_t num_gpu_buffer_slots      = 3;
-  uint64_t cpu_buffer_size           = uint64_t{1} << 20;
-  uint64_t pinned_buffer_size        = uint64_t{1} << 10;
-  uint64_t gpu_buffer_size           = uint64_t{1} << 10;
+  uint32_t degree               = 64;
+  uint32_t runs                 = 1;
+  uint32_t k                    = 10;
+  uint32_t itopk                = 128;
+  double min_recall             = 0.9;
+  uint32_t num_workers             = 3;
+  uint32_t num_pinned_buffer_slots = 5;
+  uint32_t num_gpu_buffer_slots    = 3;
 };
 
 auto usage(std::ostream& output, const char* program) -> void
@@ -57,10 +53,8 @@ auto usage(std::ostream& output, const char* program) -> void
   output << "usage: " << program
          << " --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]\n"
             "       [--k N] [--itopk N] [--min-recall R]\n"
-            "       [--num-workers N] [--num-cpu-buffer-slots N]\n"
-            "       [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N]\n"
-            "       [--cpu-buffer-size BYTES] [--pinned-buffer-size BYTES]\n"
-            "       [--gpu-buffer-size BYTES]\n";
+            "       [--num-workers N] [--num-pinned-buffer-slots N]\n"
+            "       [--num-gpu-buffer-slots N]\n";
 }
 
 auto parse_options(int argc, char** argv) -> options
@@ -90,18 +84,10 @@ auto parse_options(int argc, char** argv) -> options
       result.min_recall = std::stod(value());
     } else if (argument == "--num-workers") {
       result.num_workers = static_cast<uint32_t>(std::stoul(value()));
-    } else if (argument == "--num-cpu-buffer-slots") {
-      result.num_cpu_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--num-pinned-buffer-slots") {
       result.num_pinned_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--num-gpu-buffer-slots") {
       result.num_gpu_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
-    } else if (argument == "--cpu-buffer-size") {
-      result.cpu_buffer_size = std::stoull(value());
-    } else if (argument == "--pinned-buffer-size") {
-      result.pinned_buffer_size = std::stoull(value());
-    } else if (argument == "--gpu-buffer-size") {
-      result.gpu_buffer_size = std::stoull(value());
     } else {
       throw std::runtime_error("unknown option: " + argument);
     }
@@ -110,13 +96,9 @@ auto parse_options(int argc, char** argv) -> options
   if (result.runs == 0) { throw std::runtime_error("--runs must be positive"); }
   if (result.k == 0) { throw std::runtime_error("--k must be positive"); }
   if (result.itopk < result.k) { throw std::runtime_error("--itopk must be at least --k"); }
-  if (result.num_workers == 0 || result.num_cpu_buffer_slots == 0 ||
-      result.num_pinned_buffer_slots == 0 || result.num_gpu_buffer_slots == 0) {
-    throw std::runtime_error("worker and buffer slot counts must be positive");
-  }
-  if (result.cpu_buffer_size == 0 || result.pinned_buffer_size == 0 ||
-      result.gpu_buffer_size == 0) {
-    throw std::runtime_error("buffer sizes must be positive");
+  if (result.num_workers == 0 || result.num_pinned_buffer_slots == 0 ||
+      result.num_gpu_buffer_slots == 0) {
+    throw std::runtime_error("worker and resource lease counts must be positive");
   }
   if (result.min_recall < 0.0 || result.min_recall > 1.0) {
     throw std::runtime_error("--min-recall must be between 0 and 1");
@@ -163,10 +145,12 @@ auto read_matrix(const std::filesystem::path& path) -> matrix<T>
   if (extension == ".fvecs" || extension == ".ivecs") {
     int32_t cols = 0;
     input.read(reinterpret_cast<char*>(&cols), sizeof(cols));
-    if (!input || cols <= 0) { throw std::runtime_error("invalid vecs header in " + path.string()); }
+    if (!input || cols <= 0) {
+      throw std::runtime_error("invalid vecs header in " + path.string());
+    }
     input.seekg(0, std::ios::end);
     const std::streamoff bytes = input.tellg();
-    const auto row_bytes = static_cast<std::streamoff>(sizeof(int32_t) + cols * sizeof(T));
+    const auto row_bytes       = static_cast<std::streamoff>(sizeof(int32_t) + cols * sizeof(T));
     if (bytes <= 0 || bytes % row_bytes != 0) {
       throw std::runtime_error("invalid vecs file size in " + path.string());
     }
@@ -200,9 +184,8 @@ auto read_matrix(const std::filesystem::path& path) -> matrix<T>
   return result;
 }
 
-auto compute_recall(const std::vector<uint32_t>& found,
-                    const matrix<int32_t>& truth,
-                    uint32_t k) -> double
+auto compute_recall(const std::vector<uint32_t>& found, const matrix<int32_t>& truth, uint32_t k)
+  -> double
 {
   int64_t hits = 0;
   for (int64_t row = 0; row < truth.rows; ++row) {
@@ -239,7 +222,7 @@ auto main(int argc, char** argv) -> int
     auto host             = read_matrix<float>(dataset_path);
     auto queries          = read_matrix<float>(query_path);
     const auto truth      = read_matrix<int32_t>(truth_path);
-    const uint32_t degree   = cli.degree;
+    const uint32_t degree = cli.degree;
     if (host.cols % 2 != 0) { throw std::runtime_error("GPiPNN requires an even dimension"); }
     if (queries.cols != host.cols) { throw std::runtime_error("base/query dimension mismatch"); }
     if (truth.rows != queries.rows) {
@@ -257,19 +240,16 @@ auto main(int argc, char** argv) -> int
               << "degree:  " << degree << '\n'
               << "runs:    " << cli.runs << '\n'
               << "pipeline: workers=" << cli.num_workers
-              << ", slots(cpu/pinned/gpu)=" << cli.num_cpu_buffer_slots << "/"
-              << cli.num_pinned_buffer_slots << "/" << cli.num_gpu_buffer_slots
-              << ", bytes(cpu/pinned/gpu)=" << cli.cpu_buffer_size << "/"
-              << cli.pinned_buffer_size << "/" << cli.gpu_buffer_size << '\n'
-              << "validation: recall@" << cli.k << " >= " << cli.min_recall
-              << " at itopk " << cli.itopk << '\n';
+              << ", pinned leases=" << cli.num_pinned_buffer_slots
+              << ", device leases=" << cli.num_gpu_buffer_slots << '\n'
+              << "validation: recall@" << cli.k << " >= " << cli.min_recall << " at itopk "
+              << cli.itopk << '\n';
 
     raft::resources resources;
     raft::resource::set_workspace_to_pool_resource(resources);
     const auto stream = raft::resource::get_cuda_stream(resources).get();
-    auto dataset =
-      raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols);
-    auto graph = raft::make_device_matrix<uint32_t, int64_t>(resources, host.rows, degree);
+    auto dataset      = raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols);
+    auto graph        = raft::make_device_matrix<uint32_t, int64_t>(resources, host.rows, degree);
 
     cuda_check(cudaMemcpyAsync(dataset.data_handle(),
                                host.data.data(),
@@ -282,15 +262,11 @@ auto main(int argc, char** argv) -> int
     host.data.shrink_to_fit();
 
     gpipnn::index_params params;
-    params.graph_degree  = degree;
-    params.max_candidates = std::max<uint32_t>(params.max_candidates, degree);
-    params.num_workers = cli.num_workers;
-    params.num_cpu_buffer_slots = cli.num_cpu_buffer_slots;
+    params.graph_degree            = degree;
+    params.max_candidates          = std::max<uint32_t>(params.max_candidates, degree);
+    params.num_workers             = cli.num_workers;
     params.num_pinned_buffer_slots = cli.num_pinned_buffer_slots;
-    params.num_gpu_buffer_slots = cli.num_gpu_buffer_slots;
-    params.cpu_buffer_size = cli.cpu_buffer_size;
-    params.pinned_buffer_size = cli.pinned_buffer_size;
-    params.gpu_buffer_size = cli.gpu_buffer_size;
+    params.num_gpu_buffer_slots    = cli.num_gpu_buffer_slots;
 
     double total_seconds = 0.0;
     for (uint32_t run = 1; run <= cli.runs; ++run) {
@@ -324,8 +300,7 @@ auto main(int argc, char** argv) -> int
                                  cudaMemcpyHostToDevice,
                                  stream),
                  "upload queries");
-      auto neighbors =
-        raft::make_device_matrix<uint32_t, int64_t>(resources, queries.rows, cli.k);
+      auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(resources, queries.rows, cli.k);
       auto distances = raft::make_device_matrix<float, int64_t>(resources, queries.rows, cli.k);
 
       cuvs::neighbors::cagra::search_params search_params;
