@@ -24,6 +24,7 @@
  *   mc=<n>          max_candidates, i.e. the HashPrune reservoir capacity (default 128)
  *   alpha=<f>       occlusion threshold (default 1.2)
  *   witness=<n>     max_witnesses, reservoirs DirectEdgePrune scans per row (default 0 = all)
+ *   leafocc=<f>     leaf_occlusion_alpha, the in-leaf occlusion prune before HashPrune (0 = off)
  *   fanout=8x4,9x10 comma-separated list of (fanout_level0)x(fanout_level1) configs
  *   leaf=<n>        max_leaf_size (default 1024)
  *   rounds=<n>      max_rounds (default 4)
@@ -33,6 +34,7 @@
  *                   truth on disk is L2, so cosine needs a cosine ground truth to score against
  *   cagra=0|1       also build and search the CAGRA NN-descent baseline (default 1)
  *   deep=0|1        also report carve stats, accumulator fill and pre-prune graph recall
+ *   padcheck=0|1    report the built graph's ring padding (slots the prune had no candidate for)
  *   hostdata=0|1    build from a host copy of the base, through the host-dataset overload
  *   hosthalf=0|1    with hostdata, hold that host copy as fp16 instead of fp32, halving its host
  *                   memory; under L2 it is then the build's operand itself
@@ -169,6 +171,7 @@ struct options {
   uint32_t leaf_degree    = gp::index_params{}.leaf_degree;
   float alpha             = gp::index_params{}.alpha;
   uint32_t max_witnesses  = gp::index_params{}.max_witnesses;
+  float leaf_occlusion    = gp::index_params{}.leaf_occlusion_alpha;
   float dataset_max_abs   = gp::index_params{}.dataset_max_abs;
   uint32_t max_leaders    = gp::index_params{}.max_leaders;
   float leader_fraction   = gp::index_params{}.leader_fraction;
@@ -200,7 +203,9 @@ struct options {
    */
   uint32_t nnd_iters = 20;
   bool deep          = false;
-  bool use_public    = false;
+  /** Count ring padding in the built graph even without the graph diagnostics. */
+  bool padcheck   = false;
+  bool use_public = false;
   /** Build from a host copy of the base through the host-dataset overload. */
   bool host_dataset = false;
   /** Hold that host copy as fp16. */
@@ -340,6 +345,8 @@ auto parse_options(int argc, char** argv) -> options
       o.alpha = std::stof(val);
     } else if (key == "witness") {
       o.max_witnesses = static_cast<uint32_t>(std::stoul(val));
+    } else if (key == "leafocc") {
+      o.leaf_occlusion = std::stof(val);
     } else if (key == "fanout") {
       o.fanouts = parse_fanouts(val);
     } else if (key == "leaf") {
@@ -366,6 +373,8 @@ auto parse_options(int argc, char** argv) -> options
       o.with_gpipnn = as_bool();
     } else if (key == "deep") {
       o.deep = as_bool();
+    } else if (key == "padcheck") {
+      o.padcheck = as_bool();
     } else if (key == "public") {
       o.use_public = as_bool();
     } else if (key == "hostdata") {
@@ -1314,6 +1323,7 @@ int main(int argc, char** argv)
     std::cout << "  max_candidates=" << opt.max_candidates << " alpha=" << opt.alpha
               << " leaf=" << opt.max_leaf_size << " rounds=" << opt.max_rounds
               << " hash_bits=" << opt.hash_bits << " leaf_degree=" << opt.leaf_degree
+              << " witness=" << opt.max_witnesses << " leafocc=" << opt.leaf_occlusion
               << " public=" << opt.use_public << std::endl;
     std::cout << "  degree=" << opt.degree << " interdeg=" << opt.intermediate_degree
               << " min_leaf=" << opt.min_leaf_size << " max_leaders=" << opt.max_leaders
@@ -1481,10 +1491,11 @@ int main(int argc, char** argv)
     }
 
     std::vector<config_result> results;
-    // Only the rank diagnostics need the graph on the host, and at 11.16M rows by degree 64 that
-    // is 2.9 GiB, so it is not allocated unless it will be read.
-    std::vector<uint32_t> h_graph(
-      opt.diagnostics && opt.graph_diagnostics ? static_cast<size_t>(n_rows) * degree : 0);
+    // Only the rank diagnostics and the padding check need the graph on the host, and at 11.16M
+    // rows by degree 64 that is 2.9 GiB, so it is not allocated unless it will be read.
+    std::vector<uint32_t> h_graph((opt.diagnostics && opt.graph_diagnostics) || opt.padcheck
+                                    ? static_cast<size_t>(n_rows) * degree
+                                    : 0);
 
     // ----------------------------------------------------------------------------------------
     // GPiPNN
@@ -1496,21 +1507,22 @@ int main(int argc, char** argv)
                 << ", fanout_level1=" << cfg.level1 << ") ===" << std::endl;
 
       cuvs::neighbors::experimental::gpipnn::index_params params;
-      params.metric          = opt.metric;
-      params.graph_degree    = static_cast<uint32_t>(degree);
-      params.max_candidates  = opt.max_candidates;
-      params.max_leaf_size   = opt.max_leaf_size;
-      params.max_rounds      = opt.max_rounds;
-      params.hash_bits       = opt.hash_bits;
-      params.leaf_degree     = opt.leaf_degree;
-      params.alpha           = opt.alpha;
-      params.max_witnesses   = opt.max_witnesses;
-      params.dataset_max_abs = opt.dataset_max_abs;
-      params.fanout_level0   = cfg.level0;
-      params.fanout_level1   = cfg.level1;
-      params.min_leaf_size   = opt.min_leaf_size;
-      params.max_leaders     = opt.max_leaders;
-      params.leader_fraction = opt.leader_fraction;
+      params.metric               = opt.metric;
+      params.graph_degree         = static_cast<uint32_t>(degree);
+      params.max_candidates       = opt.max_candidates;
+      params.max_leaf_size        = opt.max_leaf_size;
+      params.max_rounds           = opt.max_rounds;
+      params.hash_bits            = opt.hash_bits;
+      params.leaf_degree          = opt.leaf_degree;
+      params.alpha                = opt.alpha;
+      params.max_witnesses        = opt.max_witnesses;
+      params.leaf_occlusion_alpha = opt.leaf_occlusion;
+      params.dataset_max_abs      = opt.dataset_max_abs;
+      params.fanout_level0        = cfg.level0;
+      params.fanout_level1        = cfg.level1;
+      params.min_leaf_size        = opt.min_leaf_size;
+      params.max_leaders          = opt.max_leaders;
+      params.leader_fraction      = opt.leader_fraction;
 
       auto graph = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, degree);
 
@@ -1567,6 +1579,13 @@ int main(int argc, char** argv)
         if (built && opt.host_dataset && !opt.use_public) { print_host_build_stats(host_stats); }
       }
       if (!built) { continue; }
+      if (opt.padcheck) {
+        raft::update_host(h_graph.data(), graph.data_handle(), h_graph.size(), stream);
+        raft::resource::sync_stream(res);
+        const auto [slots, rows] = measure_ring_padding(h_graph, n_rows, degree);
+        std::cout << "  ring-pad slots = " << std::setprecision(4) << (100.0 * slots)
+                  << "% of all slots, over " << (100.0 * rows) << "% of rows" << std::endl;
+      }
 
       config_result r;
       r.name           = cfg.name;

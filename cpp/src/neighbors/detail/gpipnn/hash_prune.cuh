@@ -521,7 +521,7 @@ inline void hash_prune_merge(raft::resources const& res,
   // The distance occupies the low 32 bits and the owner the rest. Owners are below `n_rows`, so
   // the bits above the owner's width are zero -- except in `kInvalidKey`, whose owner field then
   // reads as the all-ones value no real owner can take, so padding still sorts last.
-  radix_sort_pairs_inplace(stream, records.keys, records.targets, n_total, 32 + key_bits(n_rows));
+  compact_sort_pairs(res, records.keys, records.targets, records.n_valid, 32 + key_bits(n_rows));
 
   // Where each owner's run starts. A binary search rather than a run-length encode because owners
   // that received no records still need a row in the accumulator, and an RLE would omit them.

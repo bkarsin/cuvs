@@ -12,6 +12,8 @@
 #include <raft/core/error.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/thrust_policy.hpp>
+#include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
@@ -23,7 +25,11 @@
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
+#include <cub/device/device_select.cuh>
 #include <cub/util_type.cuh>
+
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
 
 #include <algorithm>
 #include <cmath>
@@ -454,6 +460,64 @@ void radix_sort_pairs_inplace(
   if (d_vals.Current() != vals.data()) { vals = std::move(vals_alt); }
 }
 
+/** True for a record key that is not padding. */
+struct is_valid_key {
+  __host__ __device__ auto operator()(uint64_t key) const -> bool { return key != kInvalidKey; }
+};
+
+/**
+ * `radix_sort_pairs_inplace` over only the `n_valid` pairs whose key is not `kInvalidKey`.
+ *
+ * The valid pairs are first packed, in order, into the sort's alternate buffers, and the original
+ * arrays then serve as the other half of the double buffer, so this allocates what the plain sort
+ * does, only smaller, plus one workspace shared by both steps. Padding sorts last and the packing
+ * keeps the input order, so the result is the leading `n_valid` pairs of sorting the padded arrays.
+ * Both arrays end with `n_valid` elements.
+ */
+template <typename ValueT>
+void compact_sort_pairs(raft::resources const& res,
+                        rmm::device_uvector<uint64_t>& keys,
+                        rmm::device_uvector<ValueT>& vals,
+                        int64_t n_valid,
+                        int end_bit)
+{
+  auto stream        = raft::resource::get_cuda_stream(res).get();
+  const auto n_total = static_cast<int64_t>(keys.size());
+  if (n_valid == n_total) {
+    radix_sort_pairs_inplace(stream, keys, vals, n_total, end_bit);
+    return;
+  }
+  rmm::device_uvector<uint64_t> keys_alt(n_valid, stream);
+  rmm::device_uvector<ValueT> vals_alt(n_valid, stream);
+  auto in    = thrust::make_zip_iterator(keys.data(), vals.data());
+  auto out   = thrust::make_zip_iterator(keys_alt.data(), vals_alt.data());
+  auto flags = thrust::make_transform_iterator(keys.data(), is_valid_key{});
+  cub::DoubleBuffer<uint64_t> d_keys(keys_alt.data(), keys.data());
+  cub::DoubleBuffer<ValueT> d_vals(vals_alt.data(), vals.data());
+  size_t select_bytes = 0, sort_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceSelect::Flagged(
+    nullptr, select_bytes, in, flags, out, static_cast<int64_t*>(nullptr), n_total, stream));
+  RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
+    nullptr, sort_bytes, d_keys, d_vals, n_valid, 0, end_bit, stream));
+  const size_t scratch = (std::max(select_bytes, sort_bytes) + 15) / 16 * 16;
+  rmm::device_uvector<char> workspace(scratch + sizeof(int64_t), stream);
+  auto* n_selected = reinterpret_cast<int64_t*>(workspace.data() + scratch);
+  RAFT_CUDA_TRY(cub::DeviceSelect::Flagged(
+    workspace.data(), select_bytes, in, flags, out, n_selected, n_total, stream));
+  RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
+    workspace.data(), sort_bytes, d_keys, d_vals, n_valid, 0, end_bit, stream));
+  if (d_keys.Current() == keys_alt.data()) {
+    keys = std::move(keys_alt);
+  } else {
+    keys.resize(n_valid, stream);
+  }
+  if (d_vals.Current() == vals_alt.data()) {
+    vals = std::move(vals_alt);
+  } else {
+    vals.resize(n_valid, stream);
+  }
+}
+
 /**
  * Validates user-provided parameters against the dataset and output graph they describe. Only the
  * graph's shape is read, so it may be a device or a host view.
@@ -541,6 +605,10 @@ inline void check_params(const index_params& params, int64_t n_rows, int64_t dim
   RAFT_EXPECTS(std::isfinite(params.alpha) && params.alpha >= 1.0f,
                "gpipnn: alpha must be finite and >= 1 (got %f)",
                static_cast<double>(params.alpha));
+  RAFT_EXPECTS(params.leaf_occlusion_alpha == 0.0f || (std::isfinite(params.leaf_occlusion_alpha) &&
+                                                       params.leaf_occlusion_alpha >= 1.0f),
+               "gpipnn: leaf_occlusion_alpha must be 0 or finite and >= 1 (got %f)",
+               static_cast<double>(params.leaf_occlusion_alpha));
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

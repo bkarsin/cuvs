@@ -591,7 +591,11 @@ inline auto direct_edge_prune_staged(raft::resources const& res,
   }
   const auto& order = row_order.empty() ? id_order : row_order;
   staged_batch_planner planner(
-    h, order, std::min<int64_t>(l_max, kernel_max_witnesses(params)), ws.union_cap, ws.batch_cap);
+    h,
+    order,
+    kernel_alpha(params) < 1.0f ? 0 : std::min<int64_t>(l_max, kernel_max_witnesses(params)),
+    ws.union_cap,
+    ws.batch_cap);
   // A parallel loop with a statically scheduled thread descheduled waits for it, so the gather
   // and placement loops stay off the cores the planners occupy.
   const int host_threads = static_cast<int>(std::max<int64_t>(

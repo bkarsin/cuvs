@@ -22,7 +22,9 @@
 #include <thrust/fill.h>
 #include <thrust/sequence.h>
 
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
@@ -360,6 +362,21 @@ inline auto kernel_max_witnesses(const index_params& params) -> int32_t
 }
 
 /**
+ * `index_params::alpha` as the kernel reads it. With GPIPNN_SKIP_OCCLUSION=1 in the environment
+ * it is 0, below the ramp's first threshold, so nothing is accepted by the occlusion rule and the
+ * fill keeps each row's nearest `degree` reservoir entries: HashPrune's output with no
+ * DirectEdgePrune, for measuring what the prune contributes.
+ */
+inline auto kernel_alpha(const index_params& params) -> float
+{
+  static const bool skip = [] {
+    const char* v = std::getenv("GPIPNN_SKIP_OCCLUSION");
+    return v != nullptr && std::string_view(v) == "1";
+  }();
+  return skip ? 0.0f : params.alpha;
+}
+
+/**
  * Everything one `direct_edge_prune_kernel` launch reads and writes. The reservoir arrays and the
  * graph may be device or pinned host pointers; see the kernel for the meaning of each field.
  */
@@ -399,7 +416,7 @@ inline void launch_direct_edge_prune(cudaStream_t stream,
                       a.l_max,
                       config.slots,
                       a.degree,
-                      params.alpha,
+                      kernel_alpha(params),
                       kernel_max_witnesses(params),
                       a.graph_by_block,
                       a.graph,
@@ -430,7 +447,7 @@ inline void direct_edge_prune(raft::resources const& res,
                       acc.l_max,
                       config.slots,
                       degree,
-                      params.alpha,
+                      kernel_alpha(params),
                       kernel_max_witnesses(params),
                       false,
                       graph.data_handle(),
