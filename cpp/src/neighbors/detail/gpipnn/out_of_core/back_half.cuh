@@ -105,7 +105,8 @@ inline auto ooc_staged_prune_options() -> staged_prune_options
 
 /**
  * Pinned bytes the out-of-core back half needs: its two stages never hold their staging at once,
- * so one block sized for the larger serves both. `batch_rows` is as for `ooc_batch_members`.
+ * so one block sized for the larger serves both, and a skipped prune stages nothing. `batch_rows`
+ * is as for `ooc_batch_members`.
  */
 inline auto ooc_back_half_pinned_bytes(const index_params& params,
                                        int64_t n_rows,
@@ -113,13 +114,18 @@ inline auto ooc_back_half_pinned_bytes(const index_params& params,
                                        int64_t batch_rows = 0) -> int64_t
 {
   if (batch_rows <= 0) { batch_rows = n_rows; }
+  const int64_t hash_prune = 2 * ooc_hash_prune_slot_bytes(params, n_rows, batch_rows, max_leaf);
+  if (prune_skipped(params)) { return hash_prune; }
   return std::max(
-    2 * ooc_hash_prune_slot_bytes(params, n_rows, batch_rows, max_leaf),
+    hash_prune,
     staged_prune_workspace::host_bytes(
       n_rows, params.max_candidates, params.graph_degree, ooc_staged_prune_options()));
 }
 
-/** HashPrune's reservoirs, left in host memory, and the order the prune takes rows in. */
+/**
+ * HashPrune's reservoirs, left in host memory, and the order the prune takes rows in, which is
+ * empty when `prune_skipped`.
+ */
 struct ooc_hash_prune_result {
   host_accumulator acc;
   std::vector<id_t> order;
@@ -160,7 +166,6 @@ class hash_prune_pipeline {
       st_(stats != nullptr ? *stats : local_stats_),
       arena_(arena),
       reservoirs_(reservoirs),
-      order_(n_rows, 0, host_threads),
       scratch_(make_host_merge_scratch(
         host_threads, static_cast<int32_t>(params.hash_bits), params.max_candidates)),
       wall_start_(clock::now())
@@ -168,6 +173,8 @@ class hash_prune_pipeline {
     if (reservoirs_ == nullptr) {
       reservoirs_ = &own_reservoirs_.emplace(n_rows, params.max_candidates, host_threads);
     }
+    // A skipped prune copies rows in any order, so it needs none.
+    if (!prune_skipped(params)) { order_.emplace(n_rows, 0, host_threads); }
     merger_ = std::thread([this] { merge_loop(); });
   }
   hash_prune_pipeline(const hash_prune_pipeline&)                    = delete;
@@ -273,7 +280,7 @@ class hash_prune_pipeline {
       have_acc_ = true;
     }
     auto t0  = clock::now();
-    auto ord = order_.finish(n_leaves_);
+    auto ord = order_ ? order_->finish(n_leaves_) : std::vector<id_t>{};
     order_ms_ += ms(t0, clock::now());
 
     st_.alloc_ms += reservoirs_->alloc_ms();
@@ -355,11 +362,13 @@ class hash_prune_pipeline {
         auto t1 = clock::now();
         host_merge_batch(s.host, acc_, scratch_);
         auto t2 = clock::now();
-        order_.add(0,
-                   static_cast<int64_t>(s.offsets.size()) - 1,
-                   s.offsets.data(),
-                   s.members.data(),
-                   s.label_base);
+        if (order_) {
+          order_->add(0,
+                      static_cast<int64_t>(s.offsets.size()) - 1,
+                      s.offsets.data(),
+                      s.members.data(),
+                      s.label_base);
+        }
         merge_ms_ += ms(t1, t2);
         order_ms_ += ms(t2, clock::now());
         {
@@ -396,7 +405,7 @@ class hash_prune_pipeline {
   std::optional<host_accumulator_prefetch> own_reservoirs_;
   host_accumulator acc_;
   bool have_acc_ = false;
-  prune_order_builder order_;
+  std::optional<prune_order_builder> order_;
   std::vector<host_merge_scratch> scratch_;
   std::array<slot, 2> slots_;
   owned_stream copy_stream_;
@@ -486,12 +495,14 @@ inline void ooc_back_half_dry_run(raft::resources const& res,
   {
     rmm::device_uvector<char> pipeline(batch + reduced, stream);
   }
+  if (prune_skipped(params)) { return; }
   rmm::device_uvector<char> pruning(prune, stream);
 }
 
 /**
  * DirectEdgePrune over HashPrune's host reservoirs into a host graph, `direct_edge_prune_staged`
- * in `hp.order`, staging through `arena` when it is large enough. Consumes `hp`.
+ * in `hp.order`, staging through `arena` when it is large enough. When `prune_skipped`, the rows
+ * are copied into the graph on the host instead, `reservoir_rows_to_graph`. Consumes `hp`.
  */
 inline void prune_from_host_reservoirs(raft::resources const& res,
                                        const index_params& params,
@@ -505,6 +516,26 @@ inline void prune_from_host_reservoirs(raft::resources const& res,
     return std::chrono::duration<double, std::milli>(clock::now() - a).count();
   };
   const int64_t n_rows = graph.extent(0);
+  // Unmapping gigabytes of reservoirs takes a large fraction of a second and nothing waits on
+  // it, so it happens off the caller's thread. The memory is plain host memory, so this is safe
+  // even if the process exits first.
+  const auto release_async = [](ooc_hash_prune_result&& r) {
+    std::thread([acc = std::move(r.acc), order = std::move(r.order)]() mutable {
+      acc   = host_accumulator{};
+      order = std::vector<id_t>{};
+    }).detach();
+  };
+  if (prune_skipped(params)) {
+    const auto t0 = clock::now();
+    reservoir_rows_to_graph(view_of(hp.acc), graph, default_host_threads());
+    const double copy_ms = ms(t0);
+    release_async(std::move(hp));
+    if (stats != nullptr) {
+      stats->prune         = staged_prune_stats{};
+      stats->prune.wall_ms = copy_ms;
+    }
+    return;
+  }
   // Nothing below reads the buckets.
   auto t0 = clock::now();
   hp.acc.release_hashes();
@@ -522,13 +553,7 @@ inline void prune_from_host_reservoirs(raft::resources const& res,
                             need <= arena.size() ? arena.data() : nullptr);
   const double setup_ms = ms(t0);
   auto prune = direct_edge_prune_staged(res, view_of(hp.acc), hp.order, params, graph, ws);
-  // Unmapping gigabytes of reservoirs takes a large fraction of a second and nothing waits on
-  // it, so it happens off the caller's thread. The memory is plain host memory, so this is safe
-  // even if the process exits first.
-  std::thread([acc = std::move(hp.acc), order = std::move(hp.order)]() mutable {
-    acc   = host_accumulator{};
-    order = std::vector<id_t>{};
-  }).detach();
+  release_async(std::move(hp));
   if (stats != nullptr) {
     stats->prune = prune;
     stats->release_ms += release_ms;

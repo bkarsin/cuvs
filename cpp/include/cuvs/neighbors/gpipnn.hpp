@@ -61,9 +61,12 @@ struct index_params : cuvs::neighbors::index_params {
    * Capacity of the per-point HashPrune reservoir. Must be at least `graph_degree` and at most
    * `kMaxCandidates`, which is 1024.
    *
-   * Setting this equal to `graph_degree` disables DirectEdgePrune. The default of 128 is twice
-   * the default `graph_degree`, which is an empirically good value. It is not derived from
-   * `graph_degree`, so it should be updated when `graph_degree` changes.
+   * Setting this equal to `graph_degree` disables DirectEdgePrune: each point's edges are then
+   * its reservoir, nearest first, and the build skips the prune stage entirely, which saves most
+   * in out-of-core builds. `leaf_occlusion_alpha` recovers part of the prune's recall at that
+   * setting. The default of 128 is twice the default `graph_degree`, which is an empirically good
+   * value. It is not derived from `graph_degree`, so it should be updated when `graph_degree`
+   * changes.
    */
   uint32_t max_candidates = 128;
   /**

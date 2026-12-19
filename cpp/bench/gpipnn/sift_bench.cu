@@ -597,6 +597,10 @@ void print_host_build_stats(const gp::detail::host_build_stats& h)
             << hp.merge_ms << ", merge idle " << hp.merge_idle_ms << ", reservoir alloc "
             << hp.alloc_ms << " (merge waited " << hp.alloc_wait_ms << "), prune order "
             << hp.order_ms << std::endl;
+  if (p.n_batches == 0) {
+    std::cout << "    prune skipped: reservoir rows copied to the graph " << p.wall_ms << std::endl;
+    return;
+  }
   std::cout << "    staged prune " << p.wall_ms << " (" << p.n_batches << " batches): gather "
             << p.gather_ms << ", plan wait " << p.plan_ms << ", device wait " << p.wait_ms
             << ", place " << p.place_ms << " | H2D " << p.h2d_ms << ", kernel " << p.kernel_ms
