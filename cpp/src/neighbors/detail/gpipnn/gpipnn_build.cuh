@@ -57,8 +57,9 @@ void build_graph(raft::resources const& res,
   rmm::device_uvector<float> norms(0, gpu_alloc_stream, workspace_mr);
   const half* scoring_data = nullptr;  // TODO(sdickman): get rid of raw pointer here
 
-  pinned_pool pinned_host_pool{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots)};
-  device_pool device_memory_pool{static_cast<std::ptrdiff_t>(params.num_gpu_buffer_slots), res};
+  auto& pinned_host_pool =
+    get_pinned_pool(res, static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots));
+  gpu_buffer device_buffer{static_cast<std::ptrdiff_t>(params.num_gpu_buffer_slots), res};
 
   // job.synchronize() must be called after the last job is added to the queues
   compute_job_synchronizer job_synchronizer;
@@ -84,7 +85,7 @@ void build_graph(raft::resources const& res,
   // // Single-Stage Ball Carve
   // ****************************************************************************************************
   // //
-  const int64_t init_chunks = 12;
+  const int64_t init_chunks = 10;
   const int64_t chunk_size  = n_rows / init_chunks;
   const int64_t remainder   = n_rows % init_chunks;
   std::vector<runs> initial_runs;
@@ -151,7 +152,7 @@ void build_graph(raft::resources const& res,
                                                                                 scoring_view,
                                                                                 norms_view,
                                                                                 params,
-                                                                                device_memory_pool,
+                                                                                device_buffer,
                                                                                 pinned_host_pool},
                                                 job_synchronizer,
                                                 host_manager));

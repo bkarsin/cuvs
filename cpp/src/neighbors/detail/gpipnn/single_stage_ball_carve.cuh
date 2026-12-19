@@ -45,7 +45,6 @@ struct ball_carve_context {
   rmm::device_uvector<id_t> keys;
   rmm::device_uvector<id_t> values;
   rmm::device_uvector<int64_t> slot_begin;
-  rmm::device_uvector<int64_t> slot_bucket;
   std::vector<int64_t> host_slot_bucket;
   run_layout& leaves;
   int64_t n_slots;
@@ -56,8 +55,6 @@ struct ball_carve_context {
                      rmm::device_uvector<id_t> keys,
                      rmm::device_uvector<id_t> values,
                      rmm::device_uvector<int64_t> slot_begin,
-                     rmm::device_uvector<int64_t> slot_bucket,
-                     std::vector<int64_t> host_slot_bucket,
                      run_layout& leaves,
                      int64_t n_slots,
                      int64_t n_total)
@@ -66,8 +63,6 @@ struct ball_carve_context {
       keys{std::move(keys)},
       values{std::move(values)},
       slot_begin{std::move(slot_begin)},
-      slot_bucket{std::move(slot_bucket)},
-      host_slot_bucket{std::move(host_slot_bucket)},
       leaves{leaves},
       n_slots{n_slots},
       n_total{n_total}
@@ -75,20 +70,6 @@ struct ball_carve_context {
   }
 
   ball_carve_context(ball_carve_context&&) noexcept = default;
-  ~ball_carve_context() { release_pinned_memory(); }
-
-  void release_pinned_memory()
-  {
-    auto release_allocation = [](auto& allocation) {
-      allocation.resize(0, allocation.stream());
-      allocation.shrink_to_fit(allocation.stream());
-    };
-    release_allocation(keys);
-    release_allocation(values);
-    release_allocation(slot_begin);
-    release_allocation(slot_bucket);
-    pinned_resource.release();
-  }
 };
 
 class ball_gather_finalize final : public cpu_job {
@@ -110,6 +91,13 @@ class ball_gather_finalize final : public cpu_job {
       // No candidates are valid so do no work
       return;
     }
+    context_.host_slot_bucket.resize(static_cast<std::size_t>(context_.n_slots));
+    for (std::size_t r = 0; r < context_.host_run_plan.size(); ++r) {
+      const auto& plan = context_.host_run_plan[r];
+      std::fill_n(context_.host_slot_bucket.data() + plan.slot_begin,
+                  plan.slot_count,
+                  context_.leaves.h_bucket[r]);
+    }
   }
 
   std::size_t dependency_id_;
@@ -125,7 +113,7 @@ struct single_stage_ball_carve_context {
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
   raft::device_vector_view<const float, int64_t> norms;
   const index_params& params;
-  device_pool& pool_dev;
+  gpu_buffer& buffer_dev;
   pinned_pool& pinned_host_pool;
 
   template <typename Runs>
@@ -137,7 +125,7 @@ struct single_stage_ball_carve_context {
     raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
     raft::device_vector_view<const float, int64_t> norms,
     const index_params& params,
-    device_pool& pool_dev,
+    gpu_buffer& buffer_dev,
     pinned_pool& pinned_host_pool)
     : leaves{leaves},
       leaders{leaders},
@@ -145,7 +133,7 @@ struct single_stage_ball_carve_context {
       dataset{dataset},
       norms{norms},
       params{params},
-      pool_dev{pool_dev},
+      buffer_dev{buffer_dev},
       pinned_host_pool{pinned_host_pool}
   {
     if constexpr (std::is_same_v<Runs,
@@ -185,8 +173,8 @@ class single_stage_ball_carve final : public gpu_job {
       return;
     }
 
-    auto pool_resource = context_.pool_dev.resource();
-    auto pool_mr       = pool_resource.get();
+    auto& gpu_buffer_slot = context_.buffer_dev.get_slot(h2d_copy_stream);
+    auto pool_mr          = gpu_buffer_slot.get();
 
     // If leaves are on CPU, copy them to the GPU
     const auto& h_bucket = context_.leaves.h_bucket;
@@ -239,17 +227,8 @@ class single_stage_ball_carve final : public gpu_job {
     RAFT_EXPECTS(total_slots < static_cast<int64_t>(kInvalidId),
                  "gpipnn: partition produced too many buckets to address with a 32-bit id");
 
-    std::vector<int64_t> host_slot_bucket(static_cast<std::size_t>(total_slots));
-    for (int64_t r = 0; r < n_runs; ++r) {
-      std::fill_n(
-        host_slot_bucket.data() + h_plan[r].slot_begin, h_plan[r].slot_count, h_bucket[r]);
-    }
     auto pinned_resource = context_.pinned_host_pool.resource();
     auto pinned_mr       = pinned_resource.get();
-    rmm::device_uvector<int64_t> slot_bucket{
-      static_cast<std::size_t>(total_slots), h2d_copy_stream, pinned_mr};
-    raft::copy(
-      slot_bucket.data(), host_slot_bucket.data(), host_slot_bucket.size(), h2d_copy_stream);
 
     rmm::device_uvector<run_plan> run_plan_buffer{
       static_cast<std::size_t>(n_runs), h2d_copy_stream, pinned_mr};
@@ -319,8 +298,9 @@ class single_stage_ball_carve final : public gpu_job {
 
       // The id half is never consulted, so it is released before the sort to reduce peak memory
       // usage.
-      sel_ids.resize(0, compute_stream);
-      sel_ids.shrink_to_fit(compute_stream);
+      // Unnecessary release for now
+      // sel_ids.resize(0, compute_stream);
+      // sel_ids.shrink_to_fit(compute_stream);
 
       // Slices per run, so a round with too few runs to fill the device still gets a full grid. The
       // 65535 cap on `gridDim.y` is why the kernel keeps a grid-stride loop.
@@ -362,12 +342,20 @@ class single_stage_ball_carve final : public gpu_job {
                         thrust::counting_iterator<id_t>(static_cast<id_t>(total_slots + 1)),
                         d_slot_begin.data());
 
+    // group_pairs_into_runs
+
     // ********** COMPLETE GPU WORK ********** //
     cuda_event compute_event;
     RAFT_CUDA_TRY(cudaEventRecord(compute_event.value(), compute_stream.get()));
     RAFT_CUDA_TRY(
       cudaStreamWaitEvent(d2h_copy_stream.get(), compute_event.value(), cudaEventWaitDefault));
+    
+    // Ensure we deallocate after data consumption
+    d_members_copy.set_stream(compute_stream);
+    d_plan.set_stream(compute_stream);
+    d_segs.set_stream(compute_stream);
     // **************************************** //
+
     // TODO(sdickman): partition work among cpu workers (can have a cpu pool manager which handles
     // the work queue)
     rmm::device_uvector<int64_t> slot_begin{
@@ -380,62 +368,46 @@ class single_stage_ball_carve final : public gpu_job {
     raft::update_host(host_keys.data(), keys.data(), n_total, d2h_copy_stream);
     raft::update_host(host_values.data(), vals.data(), n_total, d2h_copy_stream);
 
-    log_message(log_prefix, "Staged single_stage_ball_carve job ", id_);
+    // ********** COMPLETE D2H COPY ********** //
+    gpu_buffer_slot.event_record(d2h_copy_stream);
+    RAFT_CUDA_TRY(cudaStreamWaitEvent(
+      host_callback_stream.get(), gpu_buffer_slot.event(), cudaEventWaitDefault));
+    // Ensure we deallocate after data consumption
+    d_slot_begin.set_stream(d2h_copy_stream);
+    keys.set_stream(d2h_copy_stream);
+    vals.set_stream(d2h_copy_stream);
+    slot_begin.set_stream(d2h_copy_stream);
+    host_keys.set_stream(d2h_copy_stream);
+    host_values.set_stream(d2h_copy_stream);
+    // **************************************** //
 
-    // TODO(sdickman): wrap all these by this context initially, and then reference them throughout
-    // this function to more naturally track lifetime
     ball_carve_context context{std::move(pinned_resource),
                                std::move(h_plan),
                                std::move(host_keys),
                                std::move(host_values),
                                std::move(slot_begin),
-                               std::move(slot_bucket),
-                               std::move(host_slot_bucket),
                                context_.leaves,
                                total_slots,
                                n_total};
     auto finalize_job =
       std::make_unique<ball_gather_finalize>(synchronizer_, id_, std::move(context));
 
-    // Continue on a separate stream after the host copies so stream-ordered frees and the host
-    // callback do not block the D2H stream from accepting work from later jobs.
-    // ********** COMPLETE D2H COPY ********** //
-    cuda_event d2h_copy_event;
-    RAFT_CUDA_TRY(cudaEventRecord(d2h_copy_event.value(), d2h_copy_stream.get()));
-    RAFT_CUDA_TRY(cudaStreamWaitEvent(
-      host_callback_stream.get(), d2h_copy_event.value(), cudaEventWaitDefault));
-    // **************************************** //
-
-    auto release_on_host_callback_stream = [host_callback_stream](auto& allocation) {
-      allocation.set_stream(host_callback_stream);
-      allocation.resize(0, host_callback_stream);
-      allocation.shrink_to_fit(host_callback_stream);
-    };
-    release_on_host_callback_stream(d_members_copy);
-    release_on_host_callback_stream(d_plan);
-    release_on_host_callback_stream(d_slot_begin);
-    release_on_host_callback_stream(d_segs);
-    release_on_host_callback_stream(keys);
-    release_on_host_callback_stream(vals);
-    release_on_host_callback_stream(run_plan_buffer);
-
-    // This callback runs after the copies and stream-ordered frees. Releasing the device lease
-    // first lets the next GPU job acquire the pool while the CPU finalizer owns the pinned lease.
     struct host_callback_state {
-      resource_lease device_resource;
       std::unique_ptr<ball_gather_finalize> job;
       gpipnn_host_manager* host_manager;
     };
     auto callback_state = std::make_unique<host_callback_state>(
-      host_callback_state{.device_resource=std::move(pool_resource), .job=std::move(finalize_job), .host_manager=&host_manager_});
+      host_callback_state{.job = std::move(finalize_job), .host_manager = &host_manager_});
     auto invoke_ball_carve_finalize = [](void* data) noexcept {
       auto state = std::unique_ptr<host_callback_state>{static_cast<host_callback_state*>(data)};
-      state->device_resource.release();
       state->host_manager->push_job(std::move(state->job));
     };
     RAFT_CUDA_TRY(cudaLaunchHostFunc(
       host_callback_stream.get(), invoke_ball_carve_finalize, callback_state.get()));
     callback_state.release();
+
+    log_message(log_prefix, "Staged single_stage_ball_carve job ", id_);
+
   }
 
   single_stage_ball_carve_context context_;

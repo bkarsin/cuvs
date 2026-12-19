@@ -5,23 +5,29 @@
 
 #pragma once
 
+#include "../../cuda_event.hpp"
+
 #include <raft/core/error.hpp>
+#include <raft/core/resource/custom_resource.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -32,6 +38,8 @@
 #include <cuda_runtime_api.h>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
+
+using cuvs::neighbors::detail::cuda_event;
 
 inline std::mutex log_mutex;
 
@@ -45,20 +53,176 @@ void log_message(std::string_view prefix, Args&&... args)
 }
 
 class resource_lease {
+  struct lease_state {
+    struct pending_free {
+      void* ptr;
+      std::size_t bytes;
+      std::size_t alignment;
+    };
+
+    lease_state(rmm::device_async_resource_ref upstream,
+                std::shared_ptr<std::counting_semaphore<>> notifier,
+                cuda::stream_ref reclaim_stream)
+      : upstream{upstream}, notifier{std::move(notifier)}, reclaim_stream{reclaim_stream}
+    {
+    }
+
+    void allocation_started() noexcept { outstanding.fetch_add(1); }
+
+    void allocation_returned() noexcept
+    {
+      if (outstanding.fetch_sub(1) == 1) { try_release(); }
+    }
+
+    void defer_deallocation(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+    {
+      {
+        // GPU-job temporaries and CPU-finalizer buffers can be destroyed concurrently.
+        std::scoped_lock lock(mutex);
+        pending.push_back({ptr, bytes, alignment});
+      }
+      allocation_returned();
+    }
+
+    void close(std::shared_ptr<void> resource, std::shared_ptr<lease_state> self) noexcept
+    {
+      // The caller must finish all GPU and CPU accesses before closing this lease.
+      // The finalizer runs after D2H completion; outstanding also accounts for temporaries
+      // whose destructors may still be running on the GPU submission thread.
+      resource_keepalive = std::move(resource);
+      completion_keepalive = std::move(self);
+      closing.store(true);
+      try_release();
+    }
+
+    void try_release() noexcept
+    {
+      if (closing.load() && outstanding.load() == 0 && !reclaim_submitted.exchange(true)) {
+        if (pending.empty()) {
+          resource_keepalive.reset();
+          notifier->release();
+          completion_keepalive.reset();
+          return;
+        }
+        for (auto const& allocation : pending) {
+          upstream.deallocate(
+            reclaim_stream, allocation.ptr, allocation.bytes, allocation.alignment);
+        }
+        pending.clear();
+        const auto status =
+          cudaLaunchHostFunc(reclaim_stream.get(), complete_reclamation, this);
+        if (status != cudaSuccess) {
+          std::cerr << "Failed to enqueue pinned lease reclamation callback: "
+                    << cudaGetErrorString(status) << std::endl;
+          std::terminate();
+        }
+      }
+    }
+
+    static void complete_reclamation(void* data) noexcept
+    {
+      auto* raw_state = static_cast<lease_state*>(data);
+      auto state = std::move(raw_state->completion_keepalive);
+      state->resource_keepalive.reset();
+      state->notifier->release();
+    }
+
+    rmm::device_async_resource_ref upstream;
+    std::shared_ptr<std::counting_semaphore<>> notifier;
+    cuda::stream_ref reclaim_stream;
+    std::mutex mutex;
+    std::vector<pending_free> pending;
+    std::shared_ptr<void> resource_keepalive;
+    std::shared_ptr<lease_state> completion_keepalive;
+    // Counts buffers that have not yet registered a free, rather than completed CUDA frees.
+    std::atomic<std::size_t> outstanding{0};
+    std::atomic<bool> closing{false};
+    std::atomic<bool> reclaim_submitted{false};
+  };
+
+  class leased_resource {
+   public:
+    leased_resource(rmm::device_async_resource_ref upstream, std::shared_ptr<lease_state> state)
+      : upstream_{upstream}, state_{std::move(state)}
+    {
+    }
+
+    [[nodiscard]] auto allocate(
+      cuda::stream_ref stream,
+      std::size_t bytes,
+      std::size_t alignment = alignof(std::max_align_t)) -> void*
+    {
+      auto* ptr = upstream_.allocate(stream, bytes, alignment);
+      state_->allocation_started();
+      return ptr;
+    }
+
+    void deallocate(cuda::stream_ref,
+                    void* ptr,
+                    std::size_t bytes,
+                    std::size_t alignment = alignof(std::max_align_t)) noexcept
+    {
+      auto state = state_;
+      state->defer_deallocation(ptr, bytes, alignment);
+    }
+
+    [[nodiscard]] auto allocate_sync(
+      std::size_t bytes, std::size_t alignment = alignof(std::max_align_t)) -> void*
+    {
+      const auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+      auto* ptr         = allocate(stream, bytes, alignment);
+      RAFT_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+      return ptr;
+    }
+
+    void deallocate_sync(
+      void* ptr,
+      std::size_t bytes,
+      std::size_t alignment = alignof(std::max_align_t)) noexcept
+    {
+      auto state = state_;
+      upstream_.deallocate_sync(ptr, bytes, alignment);
+      state->allocation_returned();
+    }
+
+    [[nodiscard]] auto operator==(const leased_resource& other) const noexcept -> bool
+    {
+      return this == &other;
+    }
+
+    [[nodiscard]] auto operator!=(const leased_resource& other) const noexcept -> bool
+    {
+      return !(*this == other);
+    }
+
+    RMM_CONSTEXPR_FRIEND void get_property(const leased_resource&,
+                                           cuda::mr::device_accessible) noexcept
+    {
+    }
+
+   private:
+    rmm::device_async_resource_ref upstream_;
+    std::shared_ptr<lease_state> state_;
+  };
+
+  static_assert(cuda::mr::resource_with<leased_resource, cuda::mr::device_accessible>);
+
  public:
   resource_lease(rmm::device_async_resource_ref resource,
-                 std::shared_ptr<std::counting_semaphore<>> notifier)
-    : resource_{resource}, notifier_{std::move(notifier)}
+                 std::shared_ptr<std::counting_semaphore<>> notifier,
+                 cuda::stream_ref reclaim_stream)
+    : state_{std::make_shared<lease_state>(resource, std::move(notifier), reclaim_stream)},
+      resource_{std::make_shared<leased_resource>(resource, state_)}
   {
-    RAFT_EXPECTS(notifier_ != nullptr, "Cannot acquire a null resource notifier");
-    notifier_->acquire();
+    RAFT_EXPECTS(state_->notifier != nullptr, "Cannot acquire a null resource notifier");
+    state_->notifier->acquire();
   }
 
   resource_lease(const resource_lease&)                    = delete;
   auto operator=(const resource_lease&) -> resource_lease& = delete;
 
   resource_lease(resource_lease&& other) noexcept
-    : resource_{other.resource_}, notifier_{std::move(other.notifier_)}
+    : state_{std::move(other.state_)}, resource_{std::move(other.resource_)}
   {
   }
   auto operator=(resource_lease&&) -> resource_lease& = delete;
@@ -67,17 +231,17 @@ class resource_lease {
 
   void release() noexcept
   {
-    if (notifier_ != nullptr) {
-      notifier_->release();
-      notifier_.reset();
+    if (state_ != nullptr) {
+      state_->close(std::move(resource_), state_);
+      state_.reset();
     }
   }
 
-  [[nodiscard]] auto get() const noexcept -> rmm::device_async_resource_ref { return resource_; }
+  [[nodiscard]] auto get() const noexcept -> rmm::device_async_resource_ref { return *resource_; }
 
  private:
-  rmm::device_async_resource_ref resource_;
-  std::shared_ptr<std::counting_semaphore<>> notifier_;
+  std::shared_ptr<lease_state> state_;
+  std::shared_ptr<leased_resource> resource_;
 };
 
 // Only for CUDA 13
@@ -85,16 +249,15 @@ class pinned_pool {
   struct pool_handle {
     cudaMemPool_t value{};
 
-    pool_handle() try
-    {
+    pool_handle()
+    try {
       cudaMemPoolProps props{};
       props.allocType     = cudaMemAllocationTypePinned;
       props.location.type = cudaMemLocationTypeHost;
 
       RAFT_CUDA_TRY(cudaMemPoolCreate(&value, &props));
       uint64_t threshold = std::numeric_limits<uint64_t>::max();
-      RAFT_CUDA_TRY(
-        cudaMemPoolSetAttribute(value, cudaMemPoolAttrReleaseThreshold, &threshold));
+      RAFT_CUDA_TRY(cudaMemPoolSetAttribute(value, cudaMemPoolAttrReleaseThreshold, &threshold));
     } catch (const std::exception& error) {
       std::cerr << "Pinned memory pool handle setup failed: " << error.what() << std::endl;
       std::terminate();
@@ -110,11 +273,12 @@ class pinned_pool {
   };
 
  public:
-  explicit pinned_pool(std::ptrdiff_t max_resources_in_flight) try
+  explicit pinned_pool(std::ptrdiff_t max_resources_in_flight)
+  try
     : mr_{pool_.value},
+      reclaim_stream_{rmm::cuda_stream::flags::non_blocking},
       notifier_{std::make_shared<std::counting_semaphore<>>(
-        validate_max_resources_in_flight(max_resources_in_flight))}
-  {
+        validate_max_resources_in_flight(max_resources_in_flight))} {
     // Make the host pool accessible to the current GPU.
     int device;
     RAFT_CUDA_TRY(cudaGetDevice(&device));
@@ -144,9 +308,18 @@ class pinned_pool {
   pinned_pool(pinned_pool const&)                    = delete;
   auto operator=(pinned_pool const&) -> pinned_pool& = delete;
 
+  ~pinned_pool()
+  {
+    // Finish frees and permit-release callbacks before destroying the persistent CUDA pool.
+    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(reclaim_stream_.value()));
+  }
+
   [[nodiscard]] auto to_string() const noexcept -> const char* { return "pinned CPU"; }
 
-  [[nodiscard]] auto resource() -> resource_lease { return resource_lease{mr_, notifier_}; }
+  [[nodiscard]] auto resource() -> resource_lease
+  {
+    return resource_lease{mr_, notifier_, cuda::stream_ref{reclaim_stream_.value()}};
+  }
 
  private:
   static auto validate_max_resources_in_flight(std::ptrdiff_t max_resources_in_flight)
@@ -160,39 +333,109 @@ class pinned_pool {
 
   pool_handle pool_;
   rmm::mr::cuda_async_view_memory_resource mr_;
+  rmm::cuda_stream reclaim_stream_;
   std::shared_ptr<std::counting_semaphore<>> notifier_;
 };
 
-class device_pool {
+// Keep warmed pinned allocations with the RAFT handle across builds. Cache each lease limit
+// separately so changing build parameters does not change a pool used by an outstanding job.
+class pinned_pool_cache {
  public:
-  device_pool(const device_pool&)                    = delete;
-  auto operator=(const device_pool&) -> device_pool& = delete;
-
-  device_pool(std::ptrdiff_t max_resources_in_flight, raft::resources const& res)
-    : pool_{cuda::mr::any_resource<cuda::mr::device_accessible>{
-              raft::resource::get_workspace_resource_ref(res)},
-            kInitialPoolSize},
-      notifier_{std::make_shared<std::counting_semaphore<>>(
-        validate_max_resources_in_flight(max_resources_in_flight))}
+  auto get(std::ptrdiff_t max_resources_in_flight) -> pinned_pool&
   {
+    std::scoped_lock lock(mutex_);
+    auto& pool = pools_[max_resources_in_flight];
+    if (!pool) { pool = std::make_unique<pinned_pool>(max_resources_in_flight); }
+    return *pool;
   }
-
-  [[nodiscard]] auto resource() -> resource_lease { return resource_lease{pool_, notifier_}; }
 
  private:
-  static auto validate_max_resources_in_flight(std::ptrdiff_t max_resources_in_flight)
-    -> std::ptrdiff_t
+  std::mutex mutex_;
+  std::map<std::ptrdiff_t, std::unique_ptr<pinned_pool>> pools_;
+};
+
+inline auto get_pinned_pool(raft::resources const& res, std::ptrdiff_t max_resources_in_flight)
+  -> pinned_pool&
+{
+  return raft::resource::get_custom_resource<pinned_pool_cache>(res)->get(max_resources_in_flight);
+}
+
+class gpu_buffer {
+ public:
+  class gpu_buffer_slot {
+   public:
+    gpu_buffer_slot(const gpu_buffer_slot&)                    = delete;
+    auto operator=(const gpu_buffer_slot&) -> gpu_buffer_slot& = delete;
+
+    gpu_buffer_slot(gpu_buffer_slot&& other) noexcept
+      : pool_{std::move(other.pool_)}, event_{std::move(other.event_)}
+    {
+    }
+    auto operator=(gpu_buffer_slot&&) -> gpu_buffer_slot& = delete;
+
+    [[nodiscard]] auto get() noexcept -> rmm::device_async_resource_ref { return pool_; }
+
+    void event_record(cuda::stream_ref stream)
+    {
+      RAFT_CUDA_TRY(cudaEventRecord(event_.value(), stream.get()));
+    }
+
+    [[nodiscard]] auto event() const noexcept -> cudaEvent_t { return event_.value(); }
+
+   private:
+    friend class gpu_buffer;
+
+    explicit gpu_buffer_slot(raft::resources const& res)
+      : pool_{cuda::mr::any_resource<cuda::mr::device_accessible>{
+                raft::resource::get_workspace_resource_ref(res)},
+              kInitialPoolSize}
+    {
+      auto stream = raft::resource::get_cuda_stream(res);
+      RAFT_CUDA_TRY(cudaEventRecord(event_.value(), stream.get()));
+    }
+
+    static constexpr std::size_t kInitialPoolSize = std::size_t{128} << 20;
+
+    rmm::mr::pool_memory_resource pool_;
+    cuda_event event_;
+  };
+
+  gpu_buffer(const gpu_buffer&)                    = delete;
+  auto operator=(const gpu_buffer&) -> gpu_buffer& = delete;
+
+  gpu_buffer(std::ptrdiff_t num_slots, raft::resources const& res)
   {
-    RAFT_EXPECTS(max_resources_in_flight > 0, "max_resources_in_flight must be at least 1");
-    RAFT_EXPECTS(max_resources_in_flight <= std::counting_semaphore<>::max(),
-                 "max_resources_in_flight exceeds the semaphore maximum");
-    return max_resources_in_flight;
+    const auto slot_count = validate_num_slots(num_slots);
+    slots_.reserve(slot_count);
+    for (std::size_t i = 0; i < slot_count; ++i) {
+      slots_.push_back(gpu_buffer_slot{res});
+    }
   }
 
-  static constexpr std::size_t kInitialPoolSize = std::size_t{128} << 20;
+  ~gpu_buffer()
+  {
+    for (auto& slot : slots_) {
+      RAFT_CUDA_TRY_NO_THROW(cudaEventSynchronize(slot.event_.value()));
+    }
+  }
 
-  rmm::mr::pool_memory_resource pool_;
-  std::shared_ptr<std::counting_semaphore<>> notifier_;
+  [[nodiscard]] auto get_slot(cuda::stream_ref stream) -> gpu_buffer_slot&
+  {
+    auto& slot = slots_[next_slot_];
+    RAFT_CUDA_TRY(cudaStreamWaitEvent(stream.get(), slot.event_.value(), cudaEventWaitDefault));
+    next_slot_ = (next_slot_ + 1) % slots_.size();
+    return slot;
+  }
+
+ private:
+  static auto validate_num_slots(std::ptrdiff_t num_slots) -> std::size_t
+  {
+    RAFT_EXPECTS(num_slots > 0, "gpu_buffer requires at least one slot");
+    return static_cast<std::size_t>(num_slots);
+  }
+
+  std::vector<gpu_buffer_slot> slots_;
+  std::size_t next_slot_{0};
 };
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

@@ -38,11 +38,11 @@ struct matrix {
 
 struct options {
   std::string dataset;
-  uint32_t degree               = 64;
-  uint32_t runs                 = 1;
-  uint32_t k                    = 10;
-  uint32_t itopk                = 128;
-  double min_recall             = 0.9;
+  uint32_t degree                  = 64;
+  uint32_t runs                    = 1;
+  uint32_t k                       = 10;
+  uint32_t itopk                   = 128;
+  double min_recall                = 0.9;
   uint32_t num_workers             = 3;
   uint32_t num_pinned_buffer_slots = 5;
   uint32_t num_gpu_buffer_slots    = 3;
@@ -98,7 +98,7 @@ auto parse_options(int argc, char** argv) -> options
   if (result.itopk < result.k) { throw std::runtime_error("--itopk must be at least --k"); }
   if (result.num_workers == 0 || result.num_pinned_buffer_slots == 0 ||
       result.num_gpu_buffer_slots == 0) {
-    throw std::runtime_error("worker and resource lease counts must be positive");
+    throw std::runtime_error("worker and resource slot counts must be positive");
   }
   if (result.min_recall < 0.0 || result.min_recall > 1.0) {
     throw std::runtime_error("--min-recall must be between 0 and 1");
@@ -241,7 +241,7 @@ auto main(int argc, char** argv) -> int
               << "runs:    " << cli.runs << '\n'
               << "pipeline: workers=" << cli.num_workers
               << ", pinned leases=" << cli.num_pinned_buffer_slots
-              << ", device leases=" << cli.num_gpu_buffer_slots << '\n'
+              << ", device event slots=" << cli.num_gpu_buffer_slots << '\n'
               << "validation: recall@" << cli.k << " >= " << cli.min_recall << " at itopk "
               << cli.itopk << '\n';
 
