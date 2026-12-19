@@ -77,7 +77,8 @@ inline auto view_of(const host_reservoirs& h) -> host_reservoir_view
 /**
  * The graph `direct_edge_prune_kernel` writes when `prune_skipped`, built on the host straight from
  * host reservoirs: each row's nearest `degree` entries in distance order, then, in a row holding
- * fewer, the kernel's ring filler. Nothing is staged or copied to the device.
+ * fewer, the kernel's ring filler. Nothing is staged or copied to the device, and when the
+ * reservoirs' ids already are `graph` (see `make_host_accumulator`) only the filler is written.
  */
 inline void reservoir_rows_to_graph(const host_reservoir_view& h,
                                     raft::host_matrix_view<id_t, int64_t, raft::row_major> graph,
@@ -91,7 +92,7 @@ inline void reservoir_rows_to_graph(const host_reservoir_view& h,
     const int64_t c    = h.counts[p];
     const int64_t kept = std::min(c, degree);
     id_t* out          = graph.data_handle() + p * degree;
-    std::copy(row, row + kept, out);
+    if (out != row) { std::copy(row, row + kept, out); }
     const auto holds = [&](id_t key) { return std::find(row, row + c, key) != row + c; };
     int64_t offset   = 1;
     for (int64_t i = kept; i < degree; i++) {
