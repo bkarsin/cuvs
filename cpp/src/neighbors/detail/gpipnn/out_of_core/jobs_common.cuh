@@ -22,6 +22,7 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 class build_executor;
+class gpu_data_stager;
 
 template <typename... Args>
 class compute_job;
@@ -83,9 +84,8 @@ class compute_job {
 
   compute_job_synchronizer& synchronizer_;
 
-  // Jobs that don't stage follow-up work use the default no-op.
+  // Jobs that need executor follow-up work override this hook.
   virtual void accept(build_executor&) {}
-
 };
 
 class cpu_job : public compute_job<> {
@@ -96,11 +96,16 @@ class cpu_job : public compute_job<> {
 // Asynchronous GPU jobs must hand off to a tracked child during accept(), or synchronize
 // before returning from execute_impl().
 class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
+  friend class gpu_data_stager;
+
  protected:
   explicit gpu_job(compute_job_synchronizer& synchronizer)
     : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer}
   {
   }
+
+  // Jobs that consume staged input override this hook.
+  virtual void load_staged_data(gpu_data_stager&) {}
 };
 
 // The queue must outlive all workers that reference it.

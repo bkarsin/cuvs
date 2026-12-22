@@ -5,12 +5,14 @@
 
 #pragma once
 
+#include "../../../core/nvtx.hpp"
 #include "../cuda_event.hpp"
 #include "build_workspace.cuh"
 #include "common.cuh"
 #include "direct_edge_prune.cuh"
 #include "fused_leaf_topk.cuh"
 #include "hash_prune.cuh"
+#include "host_ball_accumulator.cuh"
 #include "leaf.cuh"
 #include "out_of_core/jobs_common.cuh"
 #include "out_of_core/resource_management.cuh"
@@ -33,7 +35,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -44,8 +45,6 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 using cuvs::neighbors::detail::cuda_event;
-
-class host_ball_accumulator;
 
 struct round0_member_id_op {
   int64_t begin;
@@ -180,13 +179,13 @@ class gpipnn_setup_gpu_job final : public gpu_job {
                       int64_t n_rows)
   {
     // The staged jobs will take ownership of these chunks.
-    constexpr int64_t init_chunks = 10;
-    const int64_t chunk_size      = n_rows / init_chunks;
-    const int64_t remainder       = n_rows % init_chunks;
+    constexpr int64_t kInitChunks = 10;
+    const int64_t chunk_size      = n_rows / kInitChunks;
+    const int64_t remainder       = n_rows % kInitChunks;
     auto& initial_runs            = workspace_.initial_runs;
-    initial_runs.reserve(init_chunks);
+    initial_runs.reserve(kInitChunks);
     int64_t begin = 0;
-    for (int64_t chunk_idx = 0; chunk_idx < init_chunks; ++chunk_idx) {
+    for (int64_t chunk_idx = 0; chunk_idx < kInitChunks; ++chunk_idx) {
       // Give the first chunk the remainder.
       const int64_t size = chunk_size + (chunk_idx == 0 ? remainder : 0);
       if (size == 0) { break; }
@@ -283,13 +282,16 @@ class pipnn_completion_job final : public gpu_job {
                     cuda::stream_ref,
                     cuda::stream_ref) override
   {
+    cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> completion_range(
+      "gpipnn::pipnn_completion_job");
     auto stream          = raft::resource::get_cuda_stream(compute_res).get();
     const int64_t n_rows = scoring_view_.extent(0);
     // The leaf join merges candidate records into HashPrune's reservoir in batches.
     auto acc = make_accumulator(compute_res, n_rows, params_.max_candidates);
 
     carve_stats stats;
-    auto leaves = ball_carve(compute_res, scoring_view_, norms_view_, params_, stats);
+    auto leaves =
+      ball_carve(compute_res, scoring_view_, norms_view_, params_, stats, input_acc_.get());
     RAFT_LOG_DEBUG(
       "gpipnn: %ld leaves over %ld memberships after %ld rounds (%ld chopped, %ld merged, %ld "
       "still oversized)",

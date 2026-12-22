@@ -101,6 +101,43 @@ INSTANTIATE_TEST_CASE_P(AnnGpipnnWideRange,
                         AnnGpipnnWideRangeTestF_U32,
                         ::testing::ValuesIn(wide_range_inputs));
 
+TEST(AnnGpipnnPartition, ResumesFromRound0Accumulator)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  const auto stream = raft::resource::get_cuda_stream(res);
+  constexpr int64_t kRows = 5;
+  constexpr int64_t kDim  = 16;
+  const index_params params{.max_leaf_size = 4, .min_leaf_size = 2, .max_rounds = 2};
+
+  detail::host_ball_accumulator input_acc(4);
+  const detail::id_t late_chunk[]  = {2, 4};
+  const detail::id_t early_chunk[] = {0};
+  const detail::id_t other_ball[]  = {1, 2, 3};
+  input_acc.copy_chunk(1, late_chunk, 2);
+  input_acc.copy_chunk(1, early_chunk, 1);
+  input_acc.copy_chunk(3, other_ball, 3);
+
+  // Both gathered buckets fit round 1's size threshold, so no scores are needed.
+  auto data  = raft::make_device_matrix<half, int64_t>(res, kRows, kDim);
+  auto norms = raft::make_device_vector<float, int64_t>(res, kRows);
+  detail::carve_stats stats;
+  auto leaves = detail::ball_carve(res,
+                                  raft::make_const_mdspan(data.view()),
+                                  raft::make_const_mdspan(norms.view()),
+                                  params,
+                                  stats,
+                                  &input_acc);
+
+  EXPECT_EQ(stats.rounds_run, 2);
+  EXPECT_EQ(leaves.h_bucket, (std::vector<int64_t>{1, 3}));
+  ASSERT_EQ(leaves.h_offsets, (std::vector<int64_t>{0, 3, 6}));
+  std::vector<detail::id_t> members(leaves.total());
+  raft::update_host(members.data(), leaves.members.data(), members.size(), stream);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(members, (std::vector<detail::id_t>{0, 2, 4, 1, 2, 3}));
+}
+
 TEST(AnnGpipnnPartition, BuildsWithFewerRowsThanRound0Fanout)
 {
   if (!is_supported()) { GTEST_SKIP(); }

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "host_ball_accumulator.cuh"
 #include "segmented_topk.cuh"
 
 #include <raft/core/device_mdspan.hpp>
@@ -563,12 +564,14 @@ inline auto count_oversized(const runs& r, int64_t max_size) -> int64_t
  * Two overlap-creating rounds produce the leaves; further rounds, if the size bound is still
  * violated, subdivide with fanout 1 and touch only the shrinking oversized tail. Chopping is a
  * last-resort backstop because its chunks are arbitrary subsets rather than balls.
+ * A completed host accumulator supplies round 0's output, so carving resumes at round 1.
  */
 inline auto ball_carve(raft::resources const& res,
                        raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
                        raft::device_vector_view<const float, int64_t> norms,
                        const index_params& params,
-                       carve_stats& stats) -> runs
+                       carve_stats& stats,
+                       const host_ball_accumulator* input_acc = nullptr) -> runs
 {
   auto stream           = raft::resource::get_cuda_stream(res).get();
   const int64_t n_rows   = dataset.extent(0);
@@ -576,14 +579,38 @@ inline auto ball_carve(raft::resources const& res,
   const int64_t target =
     (static_cast<int64_t>(params.min_leaf_size) + static_cast<int64_t>(params.max_leaf_size)) / 2;
 
-  // Seed with a single run holding every point in id order.
   auto mr = raft::resource::get_workspace_resource_ref(res);
   runs cur(stream, mr);
-  cur.members.resize(n_rows, stream);
-  raft::linalg::map_offset(res,
-                           raft::make_device_vector_view<id_t, int64_t>(cur.members.data(), n_rows),
-                           raft::cast_op<id_t>{});
-  set_layout(res, cur, std::vector<int64_t>{0, n_rows}, std::vector<int64_t>{0});
+  if (input_acc != nullptr) {
+    std::vector<id_t> h_members;
+    std::vector<int64_t> h_offsets{0};
+    std::vector<int64_t> h_bucket;
+    const auto& member_chunks = input_acc->member_chunks();
+    for (std::size_t slot = 0; slot < member_chunks.size(); ++slot) {
+      for (const auto& chunk : member_chunks[slot].chunks) {
+        h_members.insert(h_members.end(), chunk.begin(), chunk.end());
+      }
+      const auto end = static_cast<int64_t>(h_members.size());
+      if (end == h_offsets.back()) { continue; }
+      // Finalizers append in completion order, but leader sampling depends on member order.
+      std::sort(h_members.begin() + h_offsets.back(), h_members.end());
+      h_offsets.push_back(end);
+      h_bucket.push_back(static_cast<int64_t>(slot));
+    }
+    cur.members.resize(h_members.size(), stream);
+    if (!h_members.empty()) {
+      raft::update_device(cur.members.data(), h_members.data(), h_members.size(), stream);
+    }
+    // Synchronizes both the membership and layout copies before h_members is released.
+    set_layout(res, cur, std::move(h_offsets), std::move(h_bucket));
+  } else {
+    // Seed a standalone carve with a single run holding every point in id order.
+    cur.members.resize(n_rows, stream);
+    raft::linalg::map_offset(res,
+                            raft::make_device_vector_view<id_t, int64_t>(cur.members.data(), n_rows),
+                            raft::cast_op<id_t>{});
+    set_layout(res, cur, std::vector<int64_t>{0, n_rows}, std::vector<int64_t>{0});
+  }
 
   // A dataset that already fits in one leaf needs no carving.
   if (n_rows <= max_leaf) { return cur; }
@@ -627,8 +654,9 @@ inline auto ball_carve(raft::resources const& res,
 
   // The two overlap-creating rounds are unconditional; `max_rounds` bounds only the subdivision
   // rounds after them, and those stop as soon as nothing is oversized.
-  const int64_t n_rounds = std::max<int64_t>(2, static_cast<int64_t>(params.max_rounds));
-  for (int64_t round = 0; round < n_rounds; round++) {
+  const int64_t n_rounds    = std::max<int64_t>(2, static_cast<int64_t>(params.max_rounds));
+  const int64_t first_round = input_acc == nullptr ? 0 : 1;
+  for (int64_t round = first_round; round < n_rounds; round++) {
     if (round >= 2 && count_oversized(cur, max_leaf) == 0) { break; }
     runs next(stream, mr);
     assign_then_sort_round(res, dataset, norms, cur, config_for(round), seed_for(round), next);

@@ -14,11 +14,13 @@
 #include "out_of_core/workers.cuh"
 #include "partition.cuh"
 #include "single_stage_ball_carve.cuh"
+#include "stage_data.cuh"
 
 #include <cuvs/neighbors/gpipnn.hpp>
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
 
@@ -74,12 +76,31 @@ class build_executor {
 
   template <typename DataT>
   void build_pipnn(raft::device_matrix_view<const DataT, int64_t, raft::row_major> dataset,
-                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph);
+                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+  {
+    build_pipnn(dataset_view<DataT>{dataset}, graph);
+  }
 
+  template <typename DataT>
+  void build_pipnn(raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
+                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+  {
+    build_pipnn(dataset_view<DataT>{dataset}, graph);
+  }
+
+  void visit(gpu_data_stager& job);
   void visit(single_stage_ball_carve& job);
   void visit(ball_gather_finalize& job);
 
  private:
+  template <typename DataT>
+  using dataset_view = std::variant<raft::host_matrix_view<const DataT, int64_t, raft::row_major>,
+                                    raft::device_matrix_view<const DataT, int64_t, raft::row_major>>;
+
+  template <typename DataT>
+  void build_pipnn(dataset_view<DataT> dataset,
+                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph);
+
   void stop_workers() noexcept
   {
     gpu_queue_.close();
@@ -128,14 +149,17 @@ inline void dispatch_worker_job(build_executor& executor, cpu_job& job) { execut
 inline void dispatch_worker_job(build_executor& executor, gpu_job& job) { executor.execute(job); }
 
 template <typename DataT>
-void build_executor::build_pipnn(
-  raft::device_matrix_view<const DataT, int64_t, raft::row_major> dataset,
-  raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+void build_executor::build_pipnn(dataset_view<DataT> dataset,
+                                 raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
 {
+  const auto* device_dataset =
+    std::get_if<raft::device_matrix_view<const DataT, int64_t, raft::row_major>>(&dataset);
+  RAFT_EXPECTS(device_dataset != nullptr, "gpipnn: building from a host dataset is not implemented");
+
   auto& workspace = build_workspace_.emplace(graph);
   try {
     gpu_queue_.push_job(std::make_unique<gpipnn_setup_gpu_job<DataT>>(
-      job_synchronizer_, params_, dataset, workspace));
+      job_synchronizer_, params_, *device_dataset, workspace));
     job_synchronizer_.synchronize();
     if (workspace.setup_failure) { std::rethrow_exception(workspace.setup_failure); }
 
@@ -169,6 +193,15 @@ void build_executor::build_pipnn(
   }
   job_synchronizer_.synchronize();
   build_workspace_.reset();
+}
+
+inline void gpu_stage_host_data::accept(build_executor& executor) { executor.visit(*this); }
+
+inline void gpu_stage_dev_data::accept(build_executor& executor) { executor.visit(*this); }
+
+inline void build_executor::visit(gpu_data_stager& job)
+{
+  gpu_queue_.push_job(std::move(job.target_job_));
 }
 
 inline void single_stage_ball_carve::accept(build_executor& executor) { executor.visit(*this); } // TODO(sdickman) define this worker logic cleaner in terms of the headers

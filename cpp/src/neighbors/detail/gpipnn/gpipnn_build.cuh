@@ -31,4 +31,19 @@ void build_graph(raft::resources const& res,
   executor.build_pipnn(dataset, graph);
 }
 
+/**
+ * Builds a GPiPNN proximity graph.
+ *
+ * See cuvs::neighbors::experimental::gpipnn::build_graph.
+ */
+ template <typename DataT>
+ void build_graph(raft::resources const& res,
+                  const index_params& params,
+                  raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
+                  raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+ {
+   build_executor executor{res, params};
+   executor.build_pipnn(dataset, graph);
+ }
+
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail
