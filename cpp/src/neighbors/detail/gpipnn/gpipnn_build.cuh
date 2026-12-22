@@ -92,8 +92,9 @@ inline void build_graph_from_leaves(
                  max_members);
 
   // The prune's row order is the last thing the partition is needed for. See `build_prune_order`
-  // for details.
-  auto prune_order = build_prune_order(res, leaves, n_rows);
+  // for details. A skipped prune only copies rows, so their order does not matter.
+  auto prune_order = prune_skipped(params) ? rmm::device_uvector<id_t>(0, stream)
+                                           : build_prune_order(res, leaves, n_rows);
 
   // Nothing below reads the partition, the sketches, the owner bounds or the per-entry hashes.
   leaves.members.resize(0, stream);

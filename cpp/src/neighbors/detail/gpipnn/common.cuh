@@ -10,7 +10,6 @@
 #include <raft/core/detail/macros.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
-#include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
@@ -557,14 +556,6 @@ inline void check_params(const index_params& params, int64_t n_rows, int64_t dim
                "gpipnn: max_candidates (%u) exceeds the supported maximum of %u",
                params.max_candidates,
                kMaxCandidates);
-  // Legal but pathological: with as many slots as candidates, DirectEdgePrune's saturation pass
-  // takes back everything the occlusion rule rejected and the stage becomes a sort by distance.
-  if (params.max_candidates == params.graph_degree) {
-    RAFT_LOG_WARN(
-      "gpipnn: max_candidates == graph_degree (%u) leaves the alpha-occlusion prune with nothing "
-      "to discard; use at least 2 * graph_degree to enable it",
-      params.graph_degree);
-  }
   RAFT_EXPECTS(params.leaf_degree > 0 && params.leaf_degree <= kMaxSelectK,
                "gpipnn: leaf_degree must be in [1, %zu] (got %u)",
                static_cast<size_t>(kMaxSelectK),

@@ -991,17 +991,29 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     auto host_view = raft::make_host_matrix_view<const DataT, int64_t>(h_data.data(), n_rows, dim);
 
     // The host-dataset build runs the out-of-core back half: HashPrune into host reservoirs and
-    // the staged prune into a host graph. Every path must still give the device build's graph,
-    // with and without a witness limit or the in-leaf occlusion prune, whether the graph lands on
-    // the device or the host.
-    const std::pair<uint32_t, float> prunes[] = {{0u, 0.0f}, {4u, 0.0f}, {0u, 1.0f}, {4u, 1.2f}};
+    // the staged prune into a host graph, or with max_candidates == graph_degree the reservoir rows
+    // copied straight into it. Every path must still give the device build's graph, with and
+    // without a witness limit, the in-leaf occlusion prune or the prune itself, whether the graph
+    // lands on the device or the host.
+    struct prune_case {
+      uint32_t witnesses;
+      float occlusion;
+      bool skip;
+    };
+    const prune_case prunes[] = {{0u, 0.0f, false},
+                                 {4u, 0.0f, false},
+                                 {0u, 1.0f, false},
+                                 {4u, 1.2f, false},
+                                 {0u, 0.0f, true},
+                                 {0u, 1.0f, true}};
     for (const auto metric :
          {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::CosineExpanded}) {
-      for (const auto [witnesses, occlusion] : prunes) {
+      for (const auto [witnesses, occlusion, skip] : prunes) {
         auto params                 = make_params();
         params.metric               = metric;
         params.max_witnesses        = witnesses;
         params.leaf_occlusion_alpha = occlusion;
+        if (skip) { params.max_candidates = params.graph_degree; }
         auto g_device = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
         auto g_host   = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
         build_graph(handle_, params, device_view, g_device.view());
@@ -1016,10 +1028,10 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
                     raft::make_host_matrix_view<IdxT, int64_t>(c.data(), n_rows, degree));
         ASSERT_EQ(a, b) << "host and device datasets built different graphs (metric "
                         << static_cast<int>(metric) << ", witnesses " << witnesses
-                        << ", leaf occlusion " << occlusion << ")";
+                        << ", leaf occlusion " << occlusion << ", skip " << skip << ")";
         ASSERT_EQ(a, c) << "the host-graph overload built a different graph (metric "
                         << static_cast<int>(metric) << ", witnesses " << witnesses
-                        << ", leaf occlusion " << occlusion << ")";
+                        << ", leaf occlusion " << occlusion << ", skip " << skip << ")";
       }
     }
   }

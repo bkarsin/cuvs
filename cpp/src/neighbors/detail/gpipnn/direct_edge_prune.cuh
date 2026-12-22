@@ -362,18 +362,27 @@ inline auto kernel_max_witnesses(const index_params& params) -> int32_t
 }
 
 /**
- * `index_params::alpha` as the kernel reads it. With GPIPNN_SKIP_OCCLUSION=1 in the environment
- * it is 0, below the ramp's first threshold, so nothing is accepted by the occlusion rule and the
- * fill keeps each row's nearest `degree` reservoir entries: HashPrune's output with no
- * DirectEdgePrune, for measuring what the prune contributes.
+ * Whether DirectEdgePrune has nothing to do, and each row's nearest `graph_degree` reservoir
+ * entries are its edges: when the reservoirs hold no more than the graph does, or with
+ * GPIPNN_SKIP_OCCLUSION=1 in the environment, which measures what the prune contributes.
  */
-inline auto kernel_alpha(const index_params& params) -> float
+inline auto prune_skipped(const index_params& params) -> bool
 {
-  static const bool skip = [] {
+  static const bool skip_env = [] {
     const char* v = std::getenv("GPIPNN_SKIP_OCCLUSION");
     return v != nullptr && std::string_view(v) == "1";
   }();
-  return skip ? 0.0f : params.alpha;
+  return skip_env || params.max_candidates == params.graph_degree;
+}
+
+/**
+ * `index_params::alpha` as the kernel reads it: 0 when `prune_skipped`, below the ramp's first
+ * threshold, so nothing is accepted by the occlusion rule and the fill keeps each row's nearest
+ * `degree` reservoir entries in distance order.
+ */
+inline auto kernel_alpha(const index_params& params) -> float
+{
+  return prune_skipped(params) ? 0.0f : params.alpha;
 }
 
 /**

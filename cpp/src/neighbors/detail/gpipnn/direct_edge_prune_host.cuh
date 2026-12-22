@@ -74,6 +74,37 @@ inline auto view_of(const host_reservoirs& h) -> host_reservoir_view
     h.ids.data_handle(), h.dists.data_handle(), h.counts.data(), h.n_rows(), h.l_max};
 }
 
+/**
+ * The graph `direct_edge_prune_kernel` writes when `prune_skipped`, built on the host straight from
+ * host reservoirs: each row's nearest `degree` entries in distance order, then, in a row holding
+ * fewer, the kernel's ring filler. Nothing is staged or copied to the device.
+ */
+inline void reservoir_rows_to_graph(const host_reservoir_view& h,
+                                    raft::host_matrix_view<id_t, int64_t, raft::row_major> graph,
+                                    int n_threads)
+{
+  const int64_t n_rows = graph.extent(0);
+  const int64_t degree = graph.extent(1);
+#pragma omp parallel for schedule(static) num_threads(n_threads)
+  for (int64_t p = 0; p < n_rows; p++) {
+    const id_t* row    = h.ids + p * h.l_max;
+    const int64_t c    = h.counts[p];
+    const int64_t kept = std::min(c, degree);
+    id_t* out          = graph.data_handle() + p * degree;
+    std::copy(row, row + kept, out);
+    const auto holds = [&](id_t key) { return std::find(row, row + c, key) != row + c; };
+    int64_t offset   = 1;
+    for (int64_t i = kept; i < degree; i++) {
+      while (offset < n_rows && holds(static_cast<id_t>((p + offset) % n_rows))) {
+        offset++;
+      }
+      if (offset >= n_rows) { offset = n_rows - 1; }
+      out[i] = static_cast<id_t>((p + offset) % n_rows);
+      offset++;
+    }
+  }
+}
+
 /** Allocates pinned reservoirs for `n_rows` rows of `l_max` entries, without filling them. */
 inline auto allocate_host_reservoirs(raft::resources const& res, int64_t n_rows, int64_t l_max)
   -> host_reservoirs
