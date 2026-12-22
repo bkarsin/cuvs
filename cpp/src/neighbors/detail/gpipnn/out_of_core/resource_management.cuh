@@ -31,7 +31,6 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -44,10 +43,10 @@ using cuvs::neighbors::detail::cuda_event;
 inline std::mutex log_mutex;
 
 template <typename... Args>
-void log_message(std::string_view prefix, Args&&... args)
+void log_message(Args&&... args)
 {
   std::scoped_lock lock(log_mutex);
-  std::cout << std::dec << prefix;
+  std::cout << std::dec;
   (std::cout << ... << std::forward<Args>(args));
   std::cout << std::endl;
 }
@@ -379,8 +378,6 @@ class gpu_buffer {
     {
       RAFT_CUDA_TRY(cudaEventRecord(event_.value(), stream.get()));
     }
-
-    [[nodiscard]] auto event() const noexcept -> cudaEvent_t { return event_.value(); }
 
    private:
     friend class gpu_buffer;

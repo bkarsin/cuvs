@@ -10,8 +10,8 @@
 #include "fused_leaf_topk.cuh"
 #include "hash_prune.cuh"
 #include "leaf.cuh"
-#include "out_of_core/worker_managers.cuh"
-#include "single_stage_ball_carve.cuh"
+#include "out_of_core/jobs_common.cuh"
+#include "partition.cuh"
 
 #include <driver_types.h>
 #include <raft/core/device_mdspan.hpp>
@@ -29,7 +29,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
 #include <type_traits>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -59,9 +58,7 @@ class gpipnn_setup_gpu_job final : public gpu_job {
  private:
   void execute_impl(raft::resources const& compute_res,
                     cuda::stream_ref,
-                    cuda::stream_ref d2h_copy_stream,
-                    cuda::stream_ref,
-                    std::string_view) override
+                    cuda::stream_ref d2h_copy_stream) override
   {
     static_assert(std::is_same_v<DataT, float> || std::is_same_v<DataT, half> ||
                     std::is_same_v<DataT, int8_t> || std::is_same_v<DataT, uint8_t>,
@@ -171,9 +168,7 @@ class ball_carve_hash_prune_gpu_job final : public gpu_job {
  private:
   void execute_impl(raft::resources const& compute_res,
                     cuda::stream_ref,
-                    cuda::stream_ref,
-                    cuda::stream_ref,
-                    std::string_view) override
+                    cuda::stream_ref) override
   {
     auto stream          = raft::resource::get_cuda_stream(compute_res).get();
     const int64_t n_rows = scoring_view_.extent(0);

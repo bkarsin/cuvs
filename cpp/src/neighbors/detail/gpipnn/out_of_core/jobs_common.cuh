@@ -15,15 +15,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
-#include <exception>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <queue>
-#include <string_view>
 #include <utility>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
+
+class build_executor;
 
 inline std::atomic<std::size_t> next_compute_job_id{0};
 
@@ -67,6 +66,8 @@ class compute_job_synchronizer {
 
 template <typename... Args>
 class compute_job {
+  friend class build_executor;
+
  public:
   compute_job(const compute_job&)                    = delete;
   auto operator=(const compute_job&) -> compute_job& = delete;
@@ -76,19 +77,6 @@ class compute_job {
   virtual ~compute_job() { synchronizer_.record_end(); }
 
   [[nodiscard]] auto id() const noexcept -> std::size_t { return id_; }
-
-  void execute(Args... args) noexcept
-  {
-    try {
-      execute_impl(std::forward<Args>(args)...);
-    } catch (const std::exception& error) {
-      std::cerr << "Compute job failed: " << error.what() << std::endl;
-      std::terminate();
-    } catch (...) {
-      std::cerr << "Compute job failed with an unknown exception" << std::endl;
-      std::terminate();
-    }
-  }
 
  protected:
   explicit compute_job(compute_job_synchronizer& synchronizer)
@@ -103,30 +91,25 @@ class compute_job {
   const std::size_t id_;
 };
 
-class cpu_job : public compute_job<std::string_view> {
+class cpu_job : public compute_job<> {
  protected:
-  explicit cpu_job(compute_job_synchronizer& synchronizer)
-    : compute_job<std::string_view>{synchronizer}
-  {
-  }
+  explicit cpu_job(compute_job_synchronizer& synchronizer) : compute_job<>{synchronizer} {}
 };
 
-// Every asynchronous GPU job must either synchronize itself or create a child job before returning
-// so the synchronizer remains nonzero until its stream callback queues the child.
-class gpu_job : public compute_job<raft::resources const&,
-                                   cuda::stream_ref,
-                                   cuda::stream_ref,
-                                   cuda::stream_ref,
-                                   std::string_view> {
+// Asynchronous GPU jobs must hand off to a tracked child during accept(), or synchronize
+// before returning from execute_impl().
+class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
+  friend class build_executor;
+
  protected:
   explicit gpu_job(compute_job_synchronizer& synchronizer)
-    : compute_job<raft::resources const&,
-                  cuda::stream_ref,
-                  cuda::stream_ref,
-                  cuda::stream_ref,
-                  std::string_view>{synchronizer}
+    : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer}
   {
   }
+
+ private:
+  // Jobs that don't stage follow-up work use the default no-op.
+  virtual void accept(build_executor&) {}
 };
 
 // The queue must outlive all workers that reference it.

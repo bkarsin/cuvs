@@ -8,7 +8,7 @@
 #include "../../../core/nvtx.hpp"
 #include "../cuda_event.hpp"
 #include "common.cuh"
-#include "out_of_core/worker_managers.cuh"
+#include "out_of_core/jobs_common.cuh"
 #include "partition.cuh"
 #include "segmented_topk.cuh"
 
@@ -28,9 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -42,30 +40,22 @@ using cuvs::neighbors::detail::cuda_event;
 struct ball_carve_context {
   resource_lease pinned_resource;
   std::vector<run_plan> host_run_plan;
-  rmm::device_uvector<id_t> keys;
   rmm::device_uvector<id_t> values;
+  // One offset per slot plus a terminal offset giving the valid candidate count.
   rmm::device_uvector<int64_t> slot_begin;
   std::vector<int64_t> host_slot_bucket;
   run_layout& leaves;
-  int64_t n_slots;
-  int64_t n_total;
 
   ball_carve_context(resource_lease pinned_resource,
                      std::vector<run_plan> host_run_plan,
-                     rmm::device_uvector<id_t> keys,
                      rmm::device_uvector<id_t> values,
                      rmm::device_uvector<int64_t> slot_begin,
-                     run_layout& leaves,
-                     int64_t n_slots,
-                     int64_t n_total)
+                     run_layout& leaves)
     : pinned_resource{std::move(pinned_resource)},
       host_run_plan{std::move(host_run_plan)},
-      keys{std::move(keys)},
       values{std::move(values)},
       slot_begin{std::move(slot_begin)},
-      leaves{leaves},
-      n_slots{n_slots},
-      n_total{n_total}
+      leaves{leaves}
   {
   }
 
@@ -82,16 +72,17 @@ class ball_gather_finalize final : public cpu_job {
   }
 
  private:
-  void execute_impl(std::string_view log_prefix) override
+  void execute_impl() override
   {
     cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> finalize_range(
       "gpipnn::ball_gather_finalize CPU work (job=%zu)", dependency_id_);
-    const auto n_valid = context_.slot_begin.data()[context_.n_slots];
+    const auto n_slots = context_.slot_begin.size() - 1;
+    const auto n_valid = context_.slot_begin.data()[n_slots];
     if (n_valid == 0) {
       // No candidates are valid so do no work
       return;
     }
-    context_.host_slot_bucket.resize(static_cast<std::size_t>(context_.n_slots));
+    context_.host_slot_bucket.resize(n_slots);
     for (std::size_t r = 0; r < context_.host_run_plan.size(); ++r) {
       const auto& plan = context_.host_run_plan[r];
       std::fill_n(context_.host_slot_bucket.data() + plan.slot_begin,
@@ -146,20 +137,21 @@ struct single_stage_ball_carve_context {
 };
 
 class single_stage_ball_carve final : public gpu_job {
+  friend class build_executor;
+
  public:
   single_stage_ball_carve(single_stage_ball_carve_context context,
-                          compute_job_synchronizer& synchronizer,
-                          gpipnn_host_manager& host_manager)
-    : gpu_job{synchronizer}, context_{std::move(context)}, host_manager_{host_manager}
+                          compute_job_synchronizer& synchronizer)
+    : gpu_job{synchronizer}, context_{std::move(context)}
   {
   }
 
  private:
+  void accept(build_executor& executor) override;
+
   void execute_impl(raft::resources const& compute_res,
                     cuda::stream_ref h2d_copy_stream,
-                    cuda::stream_ref d2h_copy_stream,
-                    cuda::stream_ref host_callback_stream,
-                    std::string_view log_prefix) override
+                    cuda::stream_ref d2h_copy_stream) override
   {
     auto compute_stream = raft::resource::get_cuda_stream(compute_res);
     // TODO(sdickman): consider using inheritance on run_layout to make this logic less janky
@@ -195,7 +187,8 @@ class single_stage_ball_carve final : public gpu_job {
 
     // Reserve slots: one per pass-through run, `n_sub` per run being subdivided. A slot inherits
     // its run's bucket, which is how the top-level grouping survives a round.
-    std::vector<run_plan> h_plan(static_cast<std::size_t>(n_runs));
+    out_host_run_plan_.resize(static_cast<std::size_t>(n_runs));
+    auto& h_plan        = out_host_run_plan_;
     int64_t total_slots = 0;
     // `h_bucket` is non-decreasing, so a run's rank within its bucket is a running count that
     // resets at each boundary.
@@ -227,8 +220,7 @@ class single_stage_ball_carve final : public gpu_job {
     RAFT_EXPECTS(total_slots < static_cast<int64_t>(kInvalidId),
                  "gpipnn: partition produced too many buckets to address with a 32-bit id");
 
-    auto pinned_resource = context_.pinned_host_pool.resource();
-    auto pinned_mr       = pinned_resource.get();
+    auto pinned_mr = out_pinned_resource_.emplace(context_.pinned_host_pool.resource()).get();
 
     rmm::device_uvector<run_plan> run_plan_buffer{
       static_cast<std::size_t>(n_runs), h2d_copy_stream, pinned_mr};
@@ -342,76 +334,41 @@ class single_stage_ball_carve final : public gpu_job {
                         thrust::counting_iterator<id_t>(static_cast<id_t>(total_slots + 1)),
                         d_slot_begin.data());
 
-    // group_pairs_into_runs
-
     // ********** COMPLETE GPU WORK ********** //
     cuda_event compute_event;
     RAFT_CUDA_TRY(cudaEventRecord(compute_event.value(), compute_stream.get()));
     RAFT_CUDA_TRY(
       cudaStreamWaitEvent(d2h_copy_stream.get(), compute_event.value(), cudaEventWaitDefault));
-    
+
     // Ensure we deallocate after data consumption
     d_members_copy.set_stream(compute_stream);
     d_plan.set_stream(compute_stream);
     d_segs.set_stream(compute_stream);
     // **************************************** //
 
-    // TODO(sdickman): partition work among cpu workers (can have a cpu pool manager which handles
-    // the work queue)
-    rmm::device_uvector<int64_t> slot_begin{
-      static_cast<std::size_t>(total_slots + 1), d2h_copy_stream, pinned_mr};
-    rmm::device_uvector<id_t> host_keys{
-      static_cast<std::size_t>(n_total), d2h_copy_stream, pinned_mr};
-    rmm::device_uvector<id_t> host_values{
-      static_cast<std::size_t>(n_total), d2h_copy_stream, pinned_mr};
+    auto& slot_begin = out_slot_begin_.emplace(
+      static_cast<std::size_t>(total_slots + 1), d2h_copy_stream, pinned_mr);
+    auto& host_values =
+      out_host_values_.emplace(static_cast<std::size_t>(n_total), d2h_copy_stream, pinned_mr);
     raft::update_host(slot_begin.data(), d_slot_begin.data(), total_slots + 1, d2h_copy_stream);
-    raft::update_host(host_keys.data(), keys.data(), n_total, d2h_copy_stream);
     raft::update_host(host_values.data(), vals.data(), n_total, d2h_copy_stream);
 
     // ********** COMPLETE D2H COPY ********** //
     gpu_buffer_slot.event_record(d2h_copy_stream);
-    RAFT_CUDA_TRY(cudaStreamWaitEvent(
-      host_callback_stream.get(), gpu_buffer_slot.event(), cudaEventWaitDefault));
-    // Ensure we deallocate after data consumption
+    RAFT_CUDA_TRY(cudaEventRecord(completion_event_.value(), d2h_copy_stream.get()));
+    // Only offsets and values need to survive the D2H copies. Keys stay on the compute stream.
     d_slot_begin.set_stream(d2h_copy_stream);
-    keys.set_stream(d2h_copy_stream);
     vals.set_stream(d2h_copy_stream);
-    slot_begin.set_stream(d2h_copy_stream);
-    host_keys.set_stream(d2h_copy_stream);
-    host_values.set_stream(d2h_copy_stream);
     // **************************************** //
-
-    ball_carve_context context{std::move(pinned_resource),
-                               std::move(h_plan),
-                               std::move(host_keys),
-                               std::move(host_values),
-                               std::move(slot_begin),
-                               context_.leaves,
-                               total_slots,
-                               n_total};
-    auto finalize_job =
-      std::make_unique<ball_gather_finalize>(synchronizer_, id_, std::move(context));
-
-    struct host_callback_state {
-      std::unique_ptr<ball_gather_finalize> job;
-      gpipnn_host_manager* host_manager;
-    };
-    auto callback_state = std::make_unique<host_callback_state>(
-      host_callback_state{.job = std::move(finalize_job), .host_manager = &host_manager_});
-    auto invoke_ball_carve_finalize = [](void* data) noexcept {
-      auto state = std::unique_ptr<host_callback_state>{static_cast<host_callback_state*>(data)};
-      state->host_manager->push_job(std::move(state->job));
-    };
-    RAFT_CUDA_TRY(cudaLaunchHostFunc(
-      host_callback_stream.get(), invoke_ball_carve_finalize, callback_state.get()));
-    callback_state.release();
-
-    log_message(log_prefix, "Staged single_stage_ball_carve job ", id_);
-
   }
 
   single_stage_ball_carve_context context_;
-  gpipnn_host_manager& host_manager_;
+  // Declare the lease before the buffers so it outlives them.
+  std::optional<resource_lease> out_pinned_resource_;
+  std::vector<run_plan> out_host_run_plan_;
+  std::optional<rmm::device_uvector<id_t>> out_host_values_;
+  std::optional<rmm::device_uvector<int64_t>> out_slot_begin_;
+  cuda_event completion_event_;
 };
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail
