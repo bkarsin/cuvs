@@ -310,7 +310,9 @@ void build_graph(raft::resources const& res,
   // are rarely larger than `max_leaf_size`; if one is, HashPrune pins its own staging.
   //
   // The reservoirs are touched by half the host's threads: enough to have them ready before the
-  // first merge, while leaving round 0 and the first group's staging the rest.
+  // first merge, while leaving round 0 and the first group's staging the rest. With the prune
+  // skipped and as many reservoir slots as graph slots, the reservoir ids are the graph, so they
+  // are kept in the graph's own memory and the build ends without copying them.
   //
   // The device budget the bucket groups are planned into is taken now, before anything is on the
   // device, since it also sizes the pinned block: the largest group bounds the leaf join's batches.
@@ -320,7 +322,12 @@ void build_graph(raft::resources const& res,
   if (!dry) {
     arena.emplace(ooc_back_half_pinned_bytes(
       params, n_rows, params.max_leaf_size, bucket_batch_rows(budget, dim, n_rows)));
-    reservoirs.emplace(n_rows, params.max_candidates, std::max(1, default_host_threads() / 2));
+    const bool ids_in_graph =
+      prune_skipped(params) && static_cast<int64_t>(params.max_candidates) == graph.extent(1);
+    reservoirs.emplace(n_rows,
+                       params.max_candidates,
+                       std::max(1, default_host_threads() / 2),
+                       ids_in_graph ? graph.data_handle() : nullptr);
   }
   // The fp16 operand stays in host memory, and the device only ever holds a group of buckets'
   // rows of it. A half dataset under L2 already is the operand; otherwise round 0 converts each

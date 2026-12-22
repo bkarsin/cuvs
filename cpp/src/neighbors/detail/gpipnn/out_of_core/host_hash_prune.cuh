@@ -30,12 +30,44 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 /**
+ * A host array that either owns its elements or borrows a caller's array of the same size, which
+ * is how the reservoirs' ids can be the output graph itself.
+ */
+template <typename T>
+class host_array {
+ public:
+  void resize(size_t n)
+  {
+    owned_.resize(n);
+    ptr_  = owned_.data();
+    size_ = n;
+  }
+  void borrow(T* p, size_t n)
+  {
+    owned_ = host_vector<T>{};
+    ptr_   = p;
+    size_  = n;
+  }
+  [[nodiscard]] auto data() -> T* { return ptr_; }
+  [[nodiscard]] auto data() const -> const T* { return ptr_; }
+  [[nodiscard]] auto size() const -> size_t { return size_; }
+  auto operator[](size_t i) -> T& { return ptr_[i]; }
+  auto operator[](size_t i) const -> const T& { return ptr_[i]; }
+
+ private:
+  host_vector<T> owned_;
+  T* ptr_      = nullptr;
+  size_t size_ = 0;
+};
+
+/**
  * HashPrune reservoirs in pageable host memory, laid out as `accumulator`'s: row `p` holds
  * `counts[p]` entries at `[p * l_max, p * l_max + counts[p])`, distance-ascending. Slots past a
- * row's count are never read and never initialized.
+ * row's count are never read and never initialized. `ids` may be borrowed; see
+ * `make_host_accumulator`.
  */
 struct host_accumulator {
-  host_vector<id_t> ids;
+  host_array<id_t> ids;
   host_vector<float> dists;
   host_vector<uint16_t> hashes;
   std::vector<uint32_t> counts;
@@ -60,13 +92,24 @@ inline auto view_of(const host_accumulator& h) -> host_reservoir_view
  * Allocates empty host reservoirs and touches every page from `n_threads` threads, so neither
  * the zero-fill nor the page faults land inside the first merges, which would serialize them on
  * the kernel's fault path.
+ *
+ * `ids_into`, when given, is an `n_rows * l_max` array the ids are kept in rather than an
+ * allocation of their own: with `l_max` equal to the graph degree and the prune skipped, the
+ * output graph, which the reservoirs then become in place.
  */
-inline auto make_host_accumulator(int64_t n_rows, int64_t l_max, int n_threads) -> host_accumulator
+inline auto make_host_accumulator(int64_t n_rows,
+                                  int64_t l_max,
+                                  int n_threads,
+                                  id_t* ids_into = nullptr) -> host_accumulator
 {
   host_accumulator h;
   h.l_max      = l_max;
   const auto n = static_cast<size_t>(n_rows) * static_cast<size_t>(l_max);
-  h.ids.resize(n);
+  if (ids_into != nullptr) {
+    h.ids.borrow(ids_into, n);
+  } else {
+    h.ids.resize(n);
+  }
   h.dists.resize(n);
   h.hashes.resize(n);
   h.counts.assign(n_rows, 0u);
@@ -94,10 +137,10 @@ inline auto make_host_accumulator(int64_t n_rows, int64_t l_max, int n_threads) 
  */
 class host_accumulator_prefetch {
  public:
-  host_accumulator_prefetch(int64_t n_rows, int64_t l_max, int n_threads)
-    : future_(std::async(std::launch::async, [this, n_rows, l_max, n_threads] {
+  host_accumulator_prefetch(int64_t n_rows, int64_t l_max, int n_threads, id_t* ids_into = nullptr)
+    : future_(std::async(std::launch::async, [this, n_rows, l_max, n_threads, ids_into] {
         const auto t0 = std::chrono::steady_clock::now();
-        auto h        = make_host_accumulator(n_rows, l_max, n_threads);
+        auto h        = make_host_accumulator(n_rows, l_max, n_threads, ids_into);
         alloc_ms_ =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return h;

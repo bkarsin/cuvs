@@ -354,6 +354,10 @@ void build_graph(raft::resources const& res,
  * straight into host memory and never occupies the device, which is what lets a build's output
  * exceed device memory. The graph is identical to that overload's.
  *
+ * With `max_candidates` equal to `graph_degree`, HashPrune's candidate ids are kept in `graph`
+ * itself for the whole build, which saves host memory the size of the graph; its contents are
+ * unspecified until the call returns.
+ *
  * Usage example:
  * @code{.cpp}
  *   namespace gpipnn = cuvs::neighbors::experimental::gpipnn;
