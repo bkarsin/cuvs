@@ -119,6 +119,22 @@ struct index_params : cuvs::neighbors::index_params {
    */
   uint32_t max_witnesses = 0;
   /**
+   * Alpha of an occlusion prune applied inside each leaf before HashPrune, or 0 to disable it.
+   *
+   * Each leaf member's candidates are its selected leaf-mates plus every leaf-mate that selected
+   * it, and DirectEdgePrune's rule thins them using only the distances the leaf join already
+   * computed: walking a member u's candidates nearest first, q is dropped when an already kept p
+   * has q among its own candidates with `leaf_occlusion_alpha * d(p, q) < d(u, q)` (squared
+   * distances, as for `alpha`). At least `leaf_degree` of a member's candidates always survive,
+   * and the result depends on the leaf alone, so the in-core and out-of-core builds produce the
+   * same graph.
+   *
+   * This recovers part of DirectEdgePrune's recall at a fraction of its cost, which matters most
+   * when DirectEdgePrune is limited or disabled (`max_witnesses`, or `max_candidates` equal to
+   * `graph_degree`). Must be 0 or at least 1; 1.0 prunes the most.
+   */
+  float leaf_occlusion_alpha = 0.0f;
+  /**
    * Device memory, in MiB, the candidate buffer can occupy. This dictates how many leaves
    * are processed per batch. Affects only peak memory and build time, not graph quality.
    * 0 selects an automatic budget of 256 bytes per row, clamped to 512 MiB-6 GiB.

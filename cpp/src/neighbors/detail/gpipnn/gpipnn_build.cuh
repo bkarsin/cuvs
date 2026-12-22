@@ -79,7 +79,8 @@ inline void build_graph_from_leaves(
       members += leaves.size_of(hi);
       hi++;
     }
-    auto records = leaf_pick_range(res, scoring_view, norms_view, leaves, leaf_degree, lo, hi);
+    auto records = leaf_pick_range(
+      res, scoring_view, norms_view, leaves, leaf_degree, lo, hi, params.leaf_occlusion_alpha);
     n_records += records.n_valid;
     hash_prune_merge(res, sketches_view, records, params, row_begin, acc);
     lo = hi;

@@ -41,6 +41,7 @@
 #include <cstring>
 #include <numeric>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn {
@@ -991,15 +992,18 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
 
     // The host-dataset build runs the out-of-core back half: HashPrune into host reservoirs and
     // the staged prune into a host graph. Every path must still give the device build's graph,
-    // with and without a witness limit, whether the graph lands on the device or the host.
+    // with and without a witness limit or the in-leaf occlusion prune, whether the graph lands on
+    // the device or the host.
+    const std::pair<uint32_t, float> prunes[] = {{0u, 0.0f}, {4u, 0.0f}, {0u, 1.0f}, {4u, 1.2f}};
     for (const auto metric :
          {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::CosineExpanded}) {
-      for (const uint32_t witnesses : {0u, 4u}) {
-        auto params          = make_params();
-        params.metric        = metric;
-        params.max_witnesses = witnesses;
-        auto g_device        = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
-        auto g_host          = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
+      for (const auto [witnesses, occlusion] : prunes) {
+        auto params                 = make_params();
+        params.metric               = metric;
+        params.max_witnesses        = witnesses;
+        params.leaf_occlusion_alpha = occlusion;
+        auto g_device = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
+        auto g_host   = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
         build_graph(handle_, params, device_view, g_device.view());
         build_graph(handle_, params, host_view, g_host.view());
         std::vector<IdxT> a(n_rows * degree), b(n_rows * degree), c(n_rows * degree);
@@ -1011,9 +1015,91 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
                     host_view,
                     raft::make_host_matrix_view<IdxT, int64_t>(c.data(), n_rows, degree));
         ASSERT_EQ(a, b) << "host and device datasets built different graphs (metric "
-                        << static_cast<int>(metric) << ", witnesses " << witnesses << ")";
+                        << static_cast<int>(metric) << ", witnesses " << witnesses
+                        << ", leaf occlusion " << occlusion << ")";
         ASSERT_EQ(a, c) << "the host-graph overload built a different graph (metric "
-                        << static_cast<int>(metric) << ", witnesses " << witnesses << ")";
+                        << static_cast<int>(metric) << ", witnesses " << witnesses
+                        << ", leaf occlusion " << occlusion << ")";
+      }
+    }
+  }
+
+  /**
+   * The in-leaf occlusion prune, on the shared-memory path and on the global fallback that leaves
+   * too large for shared memory take. Each member's list is its forward selections plus the
+   * reverse of every selection naming it; of that list a member keeps distinct targets, at least
+   * `leaf_degree` of them or all it has, at most the walk's cap, and never an empty slot. At
+   * alpha 1 something must be dropped, or the prune is not running.
+   */
+  void testLeafOcclusion()
+  {
+    auto params = make_params();
+    scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
+    detail::carve_stats stats;
+    auto leaves     = detail::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
+    const int64_t k = params.leaf_degree;
+    auto sel        = detail::leaf_range_select(
+      handle_, op.view(), op.norms_view(), leaves, k, 0, leaves.count(), true);
+    const int64_t n_members       = sel.n_members;
+    const detail::id_t* members_d = leaves.members.data() + sel.base;
+    std::vector<detail::id_t> members(n_members), ids(n_members * k), slots(n_members * k);
+    raft::update_host(members.data(), members_d, n_members, stream_);
+    raft::update_host(ids.data(), sel.ids.data(), ids.size(), stream_);
+    raft::update_host(slots.data(), sel.slots.data(), slots.size(), stream_);
+    raft::resource::sync_stream(handle_);
+
+    // (record slot, target id) per member, in the emit kernels' slot numbering. A merged leaf can
+    // hold a point twice, and its two positions are one target.
+    std::vector<std::vector<std::pair<int64_t, detail::id_t>>> lists(n_members);
+    std::vector<int64_t> empty_slots;
+    for (int64_t i = 0; i < n_members * k; i++) {
+      const int64_t owner = i / k;
+      const auto target   = ids[i];
+      if (target == detail::kInvalidId || target == members[owner]) {
+        empty_slots.push_back(2 * i);
+        empty_slots.push_back(2 * i + 1);
+        continue;
+      }
+      lists[owner].emplace_back(2 * i, target);
+      lists[slots[i]].emplace_back(2 * i + 1, members[owner]);
+    }
+
+    const int64_t cap = std::max<int64_t>(detail::kLeafOcclusionKeepCap, detail::kLeafSmemListCap);
+    for (const float alpha : {1.0f, 1.2f}) {
+      for (const bool global : {false, true}) {
+        auto keep_d = global ? detail::leaf_occlusion_keep_global(handle_, members_d, sel, k, alpha)
+                             : detail::leaf_occlusion_keep(
+                                 handle_, members_d, sel, leaves, 0, leaves.count(), k, alpha);
+        std::vector<uint8_t> keep(keep_d.size());
+        raft::update_host(keep.data(), keep_d.data(), keep.size(), stream_);
+        raft::resource::sync_stream(handle_);
+        ASSERT_EQ(static_cast<int64_t>(keep.size()), n_members * k * 2);
+        const char* path = global ? "global" : "shared-memory";
+
+        for (const auto slot : empty_slots) {
+          ASSERT_NE(keep[slot], 1) << path << " path kept empty record slot " << slot;
+        }
+        int64_t seen = 0, kept_total = 0;
+        for (int64_t u = 0; u < n_members; u++) {
+          std::set<detail::id_t> targets, kept;
+          for (const auto& [slot, target] : lists[u]) {
+            targets.insert(target);
+            if (keep[slot] != 1) { continue; }
+            ASSERT_TRUE(kept.insert(target).second)
+              << path << " path kept target " << target << " twice for member " << u << " (alpha "
+              << alpha << ")";
+          }
+          const auto n_kept = static_cast<int64_t>(kept.size());
+          ASSERT_GE(n_kept, std::min<int64_t>(k, targets.size()))
+            << path << " path kept fewer than the floor for member " << u << " (alpha " << alpha
+            << ")";
+          ASSERT_LE(n_kept, cap) << path << " path kept past the cap for member " << u;
+          seen += static_cast<int64_t>(lists[u].size());
+          kept_total += n_kept;
+        }
+        std::cout << "  leaf occlusion (" << path << ", alpha " << alpha << "): kept " << kept_total
+                  << " of " << seen << " in-leaf records" << std::endl;
+        if (alpha == 1.0f) { ASSERT_LT(kept_total, seen) << path << " path dropped nothing"; }
       }
     }
   }

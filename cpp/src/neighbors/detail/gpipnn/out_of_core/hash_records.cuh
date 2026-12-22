@@ -95,6 +95,7 @@ RAFT_KERNEL emit_hashed_records_kernel(const id_t* __restrict__ members,
                                        int32_t hash_bits,
                                        bool by_row,
                                        const id_t* __restrict__ global_ids,
+                                       const uint8_t* __restrict__ keep,
                                        uint64_t* __restrict__ keys,
                                        uint64_t* __restrict__ vals)
 {
@@ -106,7 +107,8 @@ RAFT_KERNEL emit_hashed_records_kernel(const id_t* __restrict__ members,
   const id_t target       = sel_ids[i];
   const int64_t fwd       = i * 2;
   const int64_t rev       = fwd + 1;
-  if (target == kInvalidId || target == owner) {
+  if (target == kInvalidId || target == owner ||
+      (keep != nullptr && keep[fwd] != 1 && keep[rev] != 1)) {
     keys[fwd] = kInvalidKey;
     keys[rev] = kInvalidKey;
     vals[fwd] = pack_record_val(kInvalidId, 0u);
@@ -128,13 +130,15 @@ RAFT_KERNEL emit_hashed_records_kernel(const id_t* __restrict__ members,
     if (so - st > 0.0f) { h_rev |= 1u << b; }
   }
 
-  const float dist = sel_dists[i];
-  const id_t g_own = global_ids == nullptr ? owner : global_ids[owner];
-  const id_t g_tgt = global_ids == nullptr ? target : global_ids[target];
-  keys[fwd]        = make_sort_key(g_own, dist);
-  vals[fwd]        = pack_record_val(g_tgt, h_fwd);
-  keys[rev]        = make_sort_key(g_tgt, dist);
-  vals[rev]        = pack_record_val(g_own, h_rev);
+  const float dist    = sel_dists[i];
+  const id_t g_own    = global_ids == nullptr ? owner : global_ids[owner];
+  const id_t g_tgt    = global_ids == nullptr ? target : global_ids[target];
+  const bool keep_fwd = keep == nullptr || keep[fwd] == 1;
+  const bool keep_rev = keep == nullptr || keep[rev] == 1;
+  keys[fwd]           = keep_fwd ? make_sort_key(g_own, dist) : kInvalidKey;
+  vals[fwd]           = keep_fwd ? pack_record_val(g_tgt, h_fwd) : pack_record_val(kInvalidId, 0u);
+  keys[rev]           = keep_rev ? make_sort_key(g_tgt, dist) : kInvalidKey;
+  vals[rev]           = keep_rev ? pack_record_val(g_own, h_rev) : pack_record_val(kInvalidId, 0u);
 }
 
 /**
@@ -149,6 +153,9 @@ RAFT_KERNEL emit_hashed_records_kernel(const id_t* __restrict__ members,
  * ends of each selection are looked up by the rows they name. Otherwise the range's members are
  * sketched here, one per membership, and targets are found through the top-k's candidate slots.
  *
+ * With `occlusion_alpha` above 0, `leaf_occlusion_keep` drops the records its walk occludes;
+ * see `index_params::leaf_occlusion_alpha`.
+ *
  * @param planes `make_sketch_planes(res, dim, hash_bits, seed)`
  */
 inline auto leaf_pick_hashed(raft::resources const& res,
@@ -161,16 +168,22 @@ inline auto leaf_pick_hashed(raft::resources const& res,
                              const half* planes,
                              int32_t hash_bits,
                              const id_t* global_ids    = nullptr,
-                             const float* row_sketches = nullptr) -> hashed_records
+                             const float* row_sketches = nullptr,
+                             float occlusion           = 0.0f) -> hashed_records
 {
   auto stream = raft::resource::get_cuda_stream(res).get();
   hashed_records out(stream);
   const bool by_row = row_sketches != nullptr;
-  auto sel =
-    leaf_range_select(res, dataset, norms, leaves, k, leaf_begin, leaf_end, !by_row, global_ids);
+  auto sel          = leaf_range_select(
+    res, dataset, norms, leaves, k, leaf_begin, leaf_end, !by_row || occlusion > 0.0f, global_ids);
   const int64_t n_members = sel.n_members;
   if (n_members == 0) { return out; }
   const id_t* members = leaves.members.data() + sel.base;
+  std::optional<rmm::device_uvector<uint8_t>> keep;
+  if (occlusion > 0.0f) {
+    keep.emplace(
+      leaf_occlusion_keep(res, members, sel, leaves, leaf_begin, leaf_end, k, occlusion));
+  }
 
   rmm::device_uvector<float> member_sketches(by_row ? 0 : n_members * hash_bits, stream);
   if (!by_row) {
@@ -197,6 +210,7 @@ inline auto leaf_pick_hashed(raft::resources const& res,
                       hash_bits,
                       by_row,
                       global_ids,
+                      keep ? keep->data() : static_cast<const uint8_t*>(nullptr),
                       out.keys.data(),
                       out.vals.data());
 
@@ -290,7 +304,6 @@ inline auto reduce_hashed_records(raft::resources const& res,
 {
   auto stream = raft::resource::get_cuda_stream(res).get();
   reduced_records out(stream);
-  const auto n_total    = static_cast<int64_t>(records.keys.size());
   const int64_t n_valid = records.n_valid;
   if (n_valid == 0) {
     out.offsets.resize(1, stream);
@@ -298,7 +311,7 @@ inline auto reduce_hashed_records(raft::resources const& res,
     return out;
   }
 
-  radix_sort_pairs_inplace(stream, records.keys, records.vals, n_total, 32 + key_bits(n_rows));
+  compact_sort_pairs(res, records.keys, records.vals, n_valid, 32 + key_bits(n_rows));
 
   rmm::device_uvector<id_t> run_owner(n_valid, stream);
   rmm::device_uvector<uint32_t> run_len(n_valid, stream);
@@ -486,8 +499,18 @@ void for_each_reduced_batch(raft::resources const& res,
       members += leaves.size_of(hi);
       hi++;
     }
-    auto records = leaf_pick_hashed(
-      res, dataset, norms, leaves, k, lo, hi, planes.data(), hash_bits, global_ids, row_sketches);
+    auto records = leaf_pick_hashed(res,
+                                    dataset,
+                                    norms,
+                                    leaves,
+                                    k,
+                                    lo,
+                                    hi,
+                                    planes.data(),
+                                    hash_bits,
+                                    global_ids,
+                                    row_sketches,
+                                    params.leaf_occlusion_alpha);
     lap(&reduce_stats::pick_ms);
     const int64_t n_records = records.n_valid;
     auto reduced            = reduce_hashed_records(res, records, n_rows, l_max, hash_bits);

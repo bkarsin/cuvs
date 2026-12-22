@@ -32,6 +32,7 @@ TEST_P(AnnGpipnnTestF_U32, Determinism) { this->testDeterminism(); }
 TEST_P(AnnGpipnnTestF_U32, OutOfCorePrune) { this->testOutOfCorePrune(); }
 TEST_P(AnnGpipnnTestF_U32, OutOfCoreRound0) { this->testOutOfCoreRound0(); }
 TEST_P(AnnGpipnnTestF_U32, HostDataset) { this->testHostDataset(); }
+TEST_P(AnnGpipnnTestF_U32, LeafOcclusion) { this->testLeafOcclusion(); }
 TEST_P(AnnGpipnnTestF_U32, ReducedRecords) { this->testReducedRecords(); }
 TEST_P(AnnGpipnnTestF_U32, BucketBatch) { this->testBucketBatch(); }
 TEST_P(AnnGpipnnTestF_U32, HostPruneOrder) { this->testHostPruneOrder(); }
@@ -73,6 +74,7 @@ TEST_P(AnnGpipnnLargeTestF_U32, Determinism) { this->testDeterminism(); }
 TEST_P(AnnGpipnnLargeTestF_U32, OutOfCorePrune) { this->testOutOfCorePrune(); }
 TEST_P(AnnGpipnnLargeTestF_U32, OutOfCoreRound0) { this->testOutOfCoreRound0(); }
 TEST_P(AnnGpipnnLargeTestF_U32, HostDataset) { this->testHostDataset(); }
+TEST_P(AnnGpipnnLargeTestF_U32, LeafOcclusion) { this->testLeafOcclusion(); }
 TEST_P(AnnGpipnnLargeTestF_U32, ReducedRecords) { this->testReducedRecords(); }
 TEST_P(AnnGpipnnLargeTestF_U32, BucketBatch) { this->testBucketBatch(); }
 TEST_P(AnnGpipnnLargeTestF_U32, HostPruneOrder) { this->testHostPruneOrder(); }
