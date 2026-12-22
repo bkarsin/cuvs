@@ -31,8 +31,10 @@
 #include <thrust/sequence.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <numeric>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -302,6 +304,18 @@ struct round_config {
   int64_t target_size;
   /** Hard cap on leaders per run; bounds the top-level round. */
   int64_t max_leaders;
+};
+
+struct ball_carve_round {
+  std::variant<cpu_runs, runs> leaves;
+  std::size_t round{};
+  const std::vector<round_config>& round_configs;
+  const round_config& default_config;
+
+  [[nodiscard]] auto get_config() const noexcept -> const round_config&
+  {
+    return round < round_configs.size() ? round_configs[round] : default_config;
+  }
 };
 
 /**

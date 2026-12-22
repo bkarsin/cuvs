@@ -12,7 +12,6 @@
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <memory>
@@ -23,8 +22,6 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 class build_executor;
-
-inline std::atomic<std::size_t> next_compute_job_id{0};
 
 template <typename... Args>
 class compute_job;
@@ -76,11 +73,8 @@ class compute_job {
 
   virtual ~compute_job() { synchronizer_.record_end(); }
 
-  [[nodiscard]] auto id() const noexcept -> std::size_t { return id_; }
-
  protected:
-  explicit compute_job(compute_job_synchronizer& synchronizer)
-    : synchronizer_{synchronizer}, id_{next_compute_job_id.fetch_add(1, std::memory_order_relaxed)}
+  explicit compute_job(compute_job_synchronizer& synchronizer) : synchronizer_{synchronizer}
   {
     synchronizer_.record_start();
   }
@@ -88,7 +82,6 @@ class compute_job {
   virtual void execute_impl(Args... args) = 0;
 
   compute_job_synchronizer& synchronizer_;
-  const std::size_t id_;
 };
 
 class cpu_job : public compute_job<> {

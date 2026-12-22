@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "ball_gather_finalize.cuh"
 #include "build_jobs.cuh"
 #include "common.cuh"
 #include "direct_edge_prune.cuh"
@@ -33,8 +34,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <queue>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -110,19 +113,21 @@ class build_executor {
     struct host_callback_state {
       cpu_work_queue& queue;
       std::unique_ptr<cpu_job> job;
+      // Retain the pageable copy source until the stream dependency has completed.
+      std::vector<id_t> host_members;
     };
     auto callback_state = std::make_unique<host_callback_state>(
-      host_callback_state{.queue = cpu_queue_, .job = nullptr});
+      host_callback_state{.queue = cpu_queue_, .job = nullptr, .host_members = {}});
     // Register the child before the GPU job can be destroyed, keeping the build's
     // synchronizer nonzero even while the callback is waiting for the copy.
     callback_state->job = std::make_unique<ball_gather_finalize>(
       job.synchronizer_,
-      job.id(),
-      ball_carve_context{std::move(*job.out_pinned_resource_),
-                         std::move(job.out_host_run_plan_),
-                         std::move(*job.out_host_values_),
-                         std::move(*job.out_slot_begin_),
-                         job.context_.leaves});
+      std::move(*job.out_pinned_resource_),
+      std::move(*job.out_host_values_),
+      std::move(*job.out_slot_begin_));
+    if (auto* leaves = std::get_if<cpu_runs>(&job.carve_round_.leaves)) {
+      callback_state->host_members = std::move(leaves->h_members); // move so that the data can be freed once the data is fully processed
+    }
 
     auto stage_ball_carve_finalize = [](void* data) noexcept {
       auto state = std::unique_ptr<host_callback_state>{static_cast<host_callback_state*>(data)};
@@ -138,7 +143,7 @@ class build_executor {
       RAFT_CUDA_TRY(status);
     }
 
-    log_message("Staged single_stage_ball_carve job ", job.id());
+    log_message("Staged single_stage_ball_carve job");
   }
 
   raft::resources const& res_;
@@ -151,6 +156,10 @@ class build_executor {
   rmm::cuda_stream host_callback_stream_;
   std::vector<std::thread> cpu_threads_;
   std::thread gpu_thread_;
+
+  std::vector<round_config> round_configs_;
+  round_config default_round_config_{};
+  std::queue<ball_carve_round> pending_carve_rounds_;
 };
 
 inline void dispatch_worker_job(build_executor& executor, cpu_job& job) { executor.execute(job); } // TODO(sdickman) define this worker logic cleaner in terms of the headers
@@ -172,7 +181,7 @@ void build_executor::build_pipnn(
   rmm::device_uvector<float> norms(0, gpu_alloc_stream, workspace_mr);
   const half* scoring_data = nullptr;  // TODO(sdickman): get rid of raw pointer here
 
-  // Staged jobs borrow these inputs until their finalizers finish.
+  // The staged jobs own their chunks and borrow the shared leaders until finalization.
   std::vector<runs> initial_runs;
   rmm::device_uvector<id_t> leaders(0, gpu_alloc_stream, workspace_mr);
   auto& pinned_host_pool =
@@ -217,12 +226,22 @@ void build_executor::build_pipnn(
                         params_.fanout_level0,
                         std::min<int64_t>(params_.max_leaders, n_rows));
 
-  // A global leader sample, carving the dataset into the top-level buckets.
-  round_config config{
-    .fanout      = static_cast<int64_t>(params_.fanout_level0),
-    .split_above = params_.max_leaf_size,
-    .target_size = std::max<int64_t>(1, n_rows * params_.fanout_level0 / n_leaders),
-    .max_leaders = n_leaders};
+  const int64_t target_leaf_size =
+    (static_cast<int64_t>(params_.min_leaf_size) + params_.max_leaf_size) / 2;
+  round_configs_ = {
+    // Round 0 uses the global leader sample to carve the top-level buckets.
+    {.fanout      = static_cast<int64_t>(params_.fanout_level0),
+     .split_above = params_.max_leaf_size,
+     .target_size = std::max<int64_t>(1, n_rows * params_.fanout_level0 / n_leaders),
+     .max_leaders = n_leaders},
+    {.fanout      = static_cast<int64_t>(params_.fanout_level1),
+     .split_above = target_leaf_size,
+     .target_size = target_leaf_size,
+     .max_leaders = params_.max_leaders}};
+  default_round_config_ = {.fanout      = 1,
+                           .split_above = params_.max_leaf_size,
+                           .target_size = target_leaf_size,
+                           .max_leaders = params_.max_leaders};
 
   leaders.resize(n_leaders, gpu_alloc_stream);
   {
@@ -248,44 +267,40 @@ void build_executor::build_pipnn(
   }
   auto leaders_view = raft::make_device_vector_view<const id_t, int64_t>(leaders.data(), n_leaders);
 
-  try {
     for (auto& chunk : initial_runs) {
-      gpu_queue_.push_job(
-        std::make_unique<single_stage_ball_carve>(single_stage_ball_carve_context{chunk,
-                                                                                  leaders_view,
-                                                                                  config,
-                                                                                  scoring_view,
-                                                                                  norms_view,
-                                                                                  params_,
-                                                                                  device_buffer,
-                                                                                  pinned_host_pool},
-                                                  job_synchronizer_));
+        ball_carve_round init_ball{.leaves         = std::move(chunk),
+                                    .round          = 0,
+                                    .round_configs  = round_configs_,
+                                    .default_config = default_round_config_};
+        gpu_queue_.push_job(std::make_unique<single_stage_ball_carve>(job_synchronizer_,
+                                                                    std::move(init_ball),
+                                                                    leaders_view,
+                                                                    scoring_view,
+                                                                    norms_view,
+                                                                    params_.seed,
+                                                                    device_buffer,
+                                                                    pinned_host_pool));
     }
-  } catch (...) {
-    // A failed submission must not invalidate the inputs of already queued jobs.
     job_synchronizer_.synchronize();
-    throw;
-  }
-  job_synchronizer_.synchronize();
 
-  // The leaf join merges candidate records into HashPrune's reservoir in batches.
-  auto acc = make_accumulator(res, n_rows, params_.max_candidates);
-  runs leaves{gpu_alloc_stream, workspace_mr};
-  gpu_queue_.push_job(
+    // The leaf join merges candidate records into HashPrune's reservoir in batches.
+    auto acc = make_accumulator(res, n_rows, params_.max_candidates);
+    runs leaves{gpu_alloc_stream, workspace_mr};
+    gpu_queue_.push_job(
     std::make_unique<ball_carve_hash_prune_gpu_job<decltype(scoring_view), decltype(norms_view)>>(
-      job_synchronizer_, params_, scoring_view, norms_view, acc, leaves));
-  job_synchronizer_.synchronize();
+        job_synchronizer_, params_, scoring_view, norms_view, acc, leaves));
+    job_synchronizer_.synchronize();
 
-  auto prune_order = build_prune_order(res, leaves, n_rows);
-  leaves.members.resize(0, gpu_alloc_stream);
-  leaves.members.shrink_to_fit(gpu_alloc_stream);
-  raft::resource::sync_stream(res);
+    auto prune_order = build_prune_order(res, leaves, n_rows);
+    leaves.members.resize(0, gpu_alloc_stream);
+    leaves.members.shrink_to_fit(gpu_alloc_stream);
+    raft::resource::sync_stream(res);
 
-  const auto elapsed_seconds =
+    const auto elapsed_seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - build_start).count();
-  log_message("GPiPNN work before direct edge prune completed in ", elapsed_seconds, " seconds");
+    log_message("GPiPNN work before direct edge prune completed in ", elapsed_seconds, " seconds");
 
-  direct_edge_prune(
+    direct_edge_prune(
     res,
     acc,
     params_,
