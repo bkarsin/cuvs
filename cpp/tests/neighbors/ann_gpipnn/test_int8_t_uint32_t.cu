@@ -34,6 +34,10 @@ TEST_P(AnnGpipnnTestI8_U32, CosineRecall)
   this->testGpipnn(cuvs::distance::DistanceType::CosineExpanded);
 }
 TEST_P(AnnGpipnnTestI8_U32, Determinism) { this->testDeterminism(); }
+TEST_P(AnnGpipnnTestI8_U32, OutOfCoreRound0) { this->testOutOfCoreRound0(); }
+TEST_P(AnnGpipnnTestI8_U32, HostDataset) { this->testHostDataset(); }
+TEST_P(AnnGpipnnTestI8_U32, ReducedRecords) { this->testReducedRecords(); }
+TEST_P(AnnGpipnnTestI8_U32, BucketBatch) { this->testBucketBatch(); }
 
 INSTANTIATE_TEST_CASE_P(AnnGpipnnTest, AnnGpipnnTestI8_U32, ::testing::ValuesIn(inputs));
 

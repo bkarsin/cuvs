@@ -13,10 +13,12 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/map.cuh>
-#include <raft/linalg/norm.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/kernel_launch.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
@@ -187,14 +189,18 @@ struct finite_max_abs_op {
 };
 
 /** Largest finite magnitude in `[data, data + n)`, or 0 when there is none. */
-inline auto finite_max_abs(raft::resources const& res, const float* data, int64_t n) -> float
+inline auto finite_max_abs(
+  raft::resources const& res,
+  const float* data,
+  int64_t n,
+  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref()) -> float
 {
   auto stream = raft::resource::get_cuda_stream(res).get();
-  rmm::device_uvector<float> out(1, stream);
+  rmm::device_uvector<float> out(1, stream, mr);
   size_t bytes = 0;
   RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
     nullptr, bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
-  rmm::device_uvector<char> workspace(bytes, stream);
+  rmm::device_uvector<char> workspace(bytes, stream, mr);
   RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
     workspace.data(), bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
 
@@ -335,16 +341,51 @@ RAFT_KERNEL normalize_rows_to_half_kernel(const T* __restrict__ src,
   }
 }
 
+/** One block per row, fp32 accumulation, a fixed-size block reduction. */
+template <int BlockSize>
+RAFT_KERNEL row_norms_kernel(const half* __restrict__ data,
+                             int64_t n_rows,
+                             int64_t dim,
+                             float* __restrict__ norms)
+{
+  using BlockReduce = cub::BlockReduce<float, BlockSize>;
+  __shared__ typename BlockReduce::TempStorage temp;
+  for (int64_t r = blockIdx.x; r < n_rows; r += gridDim.x) {
+    const half* row = data + r * dim;
+    float acc       = 0.0f;
+    for (int64_t i = threadIdx.x; i < dim; i += BlockSize) {
+      const float v = __half2float(row[i]);
+      acc += v * v;
+    }
+    acc = BlockReduce(temp).Sum(acc);
+    if (threadIdx.x == 0) { norms[r] = acc; }
+    __syncthreads();
+  }
+}
+
 /**
  * Computes fp32 squared row norms of a half matrix.
  *
  * Taken from the half data rather than the caller's fp32 original so the expanded distance stays
- * self-consistent. `raft::sq_op` has a `half` overload that widens before squaring, so the
- * accumulation is fp32 throughout.
+ * self-consistent.
+ *
+ * A row's norm is the same bits however many rows the call covers. Out-of-core rounds compute
+ * norms a chunk at a time and must reproduce the norms of a whole-dataset call; a reduction whose
+ * strategy depends on the row count, as `raft::linalg::rowNorm`'s does, rounds some rows
+ * differently between the two.
  */
 inline void row_norms(const half* data, int64_t n_rows, int64_t dim, float* norms, cudaStream_t s)
 {
-  raft::linalg::rowNorm<raft::linalg::L2Norm, true>(norms, data, dim, n_rows, s);
+  if (n_rows <= 0) { return; }
+  constexpr int kBlock = 128;
+  raft::launch_kernel(cuda::stream_ref{s},
+                      std::min<int64_t>(n_rows, int64_t{1} << 20),
+                      kBlock,
+                      row_norms_kernel<kBlock>,
+                      data,
+                      n_rows,
+                      dim,
+                      norms);
 }
 
 /**
@@ -391,31 +432,34 @@ void radix_sort_pairs(cudaStream_t stream,
  * `keys`/`vals` whenever it finished on the far side.
  */
 template <typename KeyT, typename ValueT>
-void radix_sort_pairs_inplace(cudaStream_t stream,
-                              rmm::device_uvector<KeyT>& keys,
-                              rmm::device_uvector<ValueT>& vals,
-                              int64_t n,
-                              int end_bit)
+void radix_sort_pairs_inplace(
+  cudaStream_t stream,
+  rmm::device_uvector<KeyT>& keys,
+  rmm::device_uvector<ValueT>& vals,
+  int64_t n,
+  int end_bit,
+  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
-  rmm::device_uvector<KeyT> keys_alt(n, stream);
-  rmm::device_uvector<ValueT> vals_alt(n, stream);
+  rmm::device_uvector<KeyT> keys_alt(n, stream, mr);
+  rmm::device_uvector<ValueT> vals_alt(n, stream, mr);
   cub::DoubleBuffer<KeyT> d_keys(keys.data(), keys_alt.data());
   cub::DoubleBuffer<ValueT> d_vals(vals.data(), vals_alt.data());
   size_t bytes = 0;
   RAFT_CUDA_TRY(
     cub::DeviceRadixSort::SortPairs(nullptr, bytes, d_keys, d_vals, n, 0, end_bit, stream));
-  rmm::device_uvector<char> workspace(bytes, stream);
+  rmm::device_uvector<char> workspace(bytes, stream, mr);
   RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
     workspace.data(), bytes, d_keys, d_vals, n, 0, end_bit, stream));
   if (d_keys.Current() != keys.data()) { keys = std::move(keys_alt); }
   if (d_vals.Current() != vals.data()) { vals = std::move(vals_alt); }
 }
 
-/** Validates user-provided parameters against the dataset and output graph they describe. */
-inline void check_params(const index_params& params,
-                         int64_t n_rows,
-                         int64_t dim,
-                         raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+/**
+ * Validates user-provided parameters against the dataset and output graph they describe. Only the
+ * graph's shape is read, so it may be a device or a host view.
+ */
+template <typename GraphView>
+inline void check_params(const index_params& params, int64_t n_rows, int64_t dim, GraphView graph)
 {
   RAFT_EXPECTS(n_rows > 0, "gpipnn: dataset must be non-empty");
   RAFT_EXPECTS(n_rows < static_cast<int64_t>(kInvalidId),

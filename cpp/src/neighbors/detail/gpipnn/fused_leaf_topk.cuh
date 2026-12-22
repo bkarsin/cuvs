@@ -215,7 +215,8 @@ RAFT_KERNEL __launch_bounds__(kFusedThreads)
                          int64_t k,
                          id_t* __restrict__ out_ids,
                          float* __restrict__ out_dists,
-                         id_t* __restrict__ out_cand_slots)
+                         id_t* __restrict__ out_cand_slots,
+                         const id_t* __restrict__ salt_ids)
 {
 #if !GPIPNN_FUSED_LEAF_DEVICE
   // Stub for pre-sm_80 targets; see GPIPNN_FUSED_LEAF_DEVICE. Reaching this would write no output
@@ -274,7 +275,7 @@ RAFT_KERNEL __launch_bounds__(kFusedThreads)
     const id_t q = query_ids[s.query_begin + t.m_begin + r];
     sQId[r]      = q;
     sQNorm[r]    = norms[q];
-    sSalt[r]     = row_salt(q);
+    sSalt[r]     = row_salt(salt_ids == nullptr ? q : salt_ids[q]);
   }
 
   // A chunk is `kBlockN` rows of `dim` halves, copied 16 bytes at a time, which needs `dim` to be
@@ -569,7 +570,8 @@ inline void launch_fused_leaf_topk(const std::vector<segment>& segs,
                                    id_t* out_ids,
                                    float* out_dists,
                                    id_t* out_cand_slots,
-                                   cudaStream_t stream)
+                                   cudaStream_t stream,
+                                   const id_t* salt_ids = nullptr)
 {
   using geom = fused_tile_geometry<BlockM>;
   if (segs.empty()) { return; }
@@ -604,7 +606,8 @@ inline void launch_fused_leaf_topk(const std::vector<segment>& segs,
                                                                                 k,
                                                                                 out_ids,
                                                                                 out_dists,
-                                                                                out_cand_slots);
+                                                                                out_cand_slots,
+                                                                                salt_ids);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
@@ -621,7 +624,8 @@ inline void launch_fused_leaf_topk(int block_m,
                                    id_t* out_ids,
                                    float* out_dists,
                                    id_t* out_cand_slots,
-                                   cudaStream_t stream)
+                                   cudaStream_t stream,
+                                   const id_t* salt_ids = nullptr)
 {
   auto go = [&](auto tag) {
     launch_fused_leaf_topk<decltype(tag)::value>(segs,
@@ -635,7 +639,8 @@ inline void launch_fused_leaf_topk(int block_m,
                                                  out_ids,
                                                  out_dists,
                                                  out_cand_slots,
-                                                 stream);
+                                                 stream,
+                                                 salt_ids);
   };
   if (block_m == 256) {
     go(std::integral_constant<int, 256>{});

@@ -11,6 +11,7 @@
 #include <cuvs/neighbors/common.hpp>
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
@@ -102,6 +103,21 @@ struct index_params : cuvs::neighbors::index_params {
    * Pruning starts at 1.0 and increases in steps of `kAlphaRampStep=1.2` until this is reached.
    */
   float alpha = 1.2f;
+  /**
+   * How many of a row's nearest candidates DirectEdgePrune may use as witnesses, or 0 for no
+   * limit.
+   *
+   * A row's candidates can only be occluded by an accepted neighbour whose reservoir is scanned.
+   * With a limit, only accepted candidates among the row's nearest `max_witnesses` have their
+   * reservoirs scanned; candidates past that point add no occlusion, and every candidate not
+   * already occluded is accepted in distance order, with the backfill of under-full rows
+   * proceeding as before. Any value of at least `max_candidates` is the same as no limit.
+   *
+   * Each scan reads one whole reservoir row of another point, and the rows that can be scanned
+   * are known before the prune runs, so this bounds the reservoir rows each row needs to
+   * `max_witnesses + 1`. That is what dominates when the reservoirs live in host memory.
+   */
+  uint32_t max_witnesses = 0;
   /**
    * Device memory, in MiB, the candidate buffer can occupy. This dictates how many leaves
    * are processed per batch. Affects only peak memory and build time, not graph quality.
@@ -225,6 +241,167 @@ void build_graph(raft::resources const& res,
                  const index_params& params,
                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
                  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over a float `dataset` in host memory.
+ *
+ * The dataset is streamed to the device in chunks while the top level of the partition is
+ * carved, converted to the fp16 scoring operand on the way and kept in host memory. The rest of
+ * the partition and the leaf join then run a group of top-level partitions at a time, with only
+ * that group's rows on the device; HashPrune's candidate reservoirs are kept in host memory and
+ * the graph is assembled there, then uploaded into `graph`. Device memory therefore does not
+ * grow with the dataset beyond 4 bytes per row. The graph is the one the device-dataset overload
+ * builds from the same rows. To keep the graph in host memory as well, use the overload taking a
+ * host `graph`.
+ *
+ * The build uses most of the host's cores, and host memory for the operand, `n_rows * dim * 2`
+ * bytes (none for a half dataset under L2, which already is the operand), for the reservoirs,
+ * about `n_rows * params.max_candidates * 10` bytes, and for the graph.
+ *
+ * Under L2 the rows are rescaled into half's range chunk by chunk as needed, unless
+ * `params.dataset_max_abs` asserts the dataset's peak.
+ *
+ * Usage example:
+ * @code{.cpp}
+ *   namespace gpipnn = cuvs::neighbors::experimental::gpipnn;
+ *
+ *   gpipnn::index_params params;
+ *   auto host_data = raft::make_host_matrix_view<const float, int64_t>(rows, n_rows, dim);
+ *   auto graph     = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, params.graph_degree);
+ *   gpipnn::build_graph(res, params, host_data, graph.view());
+ * @endcode
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even. Pageable memory is
+ *            fine: it is staged through pinned buffers the build allocates.
+ * @param[out] graph row-major device matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over a half `dataset` in host memory.
+ *
+ * As the float host overload; half rows need no rescaling and are uploaded as they are.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major device matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over an int8 `dataset` in host memory.
+ *
+ * As the float host overload; int8 rows convert to fp16 exactly.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major device matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over a uint8 `dataset` in host memory.
+ *
+ * As the float host overload; uint8 rows convert to fp16 exactly.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major device matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over a float `dataset` in host memory, into a `graph` in
+ * host memory.
+ *
+ * As the float host-dataset overload with a device graph, except that the graph is written
+ * straight into host memory and never occupies the device, which is what lets a build's output
+ * exceed device memory. The graph is identical to that overload's.
+ *
+ * Usage example:
+ * @code{.cpp}
+ *   namespace gpipnn = cuvs::neighbors::experimental::gpipnn;
+ *
+ *   gpipnn::index_params params;
+ *   auto host_data = raft::make_host_matrix_view<const float, int64_t>(rows, n_rows, dim);
+ *   auto graph     = raft::make_host_matrix<uint32_t, int64_t>(n_rows, params.graph_degree);
+ *   gpipnn::build_graph(res, params, host_data, graph.view());
+ * @endcode
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major host matrix [n_rows, params.graph_degree]; pageable memory is fine
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over a half `dataset` in host memory, into a `graph` in
+ * host memory.
+ *
+ * As the float overload with a host graph.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major host matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over an int8 `dataset` in host memory, into a `graph` in
+ * host memory.
+ *
+ * As the float overload with a host graph.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major host matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN proximity graph over a uint8 `dataset` in host memory, into a `graph` in
+ * host memory.
+ *
+ * As the float overload with a host graph.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major host matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph);
 
 /**
  * @}

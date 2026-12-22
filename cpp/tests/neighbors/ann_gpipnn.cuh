@@ -10,7 +10,14 @@
 #include "cagra_padded_build_helpers.cuh"
 #include "naive_knn.cuh"
 
+#include "../../src/neighbors/detail/gpipnn/direct_edge_prune_host.cuh"
 #include "../../src/neighbors/detail/gpipnn/gpipnn_build.cuh"
+#include "../../src/neighbors/detail/gpipnn/out_of_core/bucket_batch.cuh"
+#include "../../src/neighbors/detail/gpipnn/out_of_core/bucket_groups.cuh"
+#include "../../src/neighbors/detail/gpipnn/out_of_core/hash_records.cuh"
+#include "../../src/neighbors/detail/gpipnn/out_of_core/host_hash_prune.cuh"
+#include "../../src/neighbors/detail/gpipnn/out_of_core/prune_order.cuh"
+#include "../../src/neighbors/detail/gpipnn/out_of_core/round0_carve.cuh"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
@@ -31,6 +38,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <set>
 #include <vector>
@@ -290,6 +298,724 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     ASSERT_GE(mean_fill, ps.graph_degree / 4.0)
       << "accumulator rows only " << mean_fill << " deep on average, for a graph_degree of "
       << ps.graph_degree << " (capacity " << l_max << ")";
+  }
+
+  /**
+   * Reducing each leaf batch on its own, with hashes computed from that batch's sketches, then
+   * merging the reduced batches must reproduce the whole-dataset HashPrune bit for bit: the same
+   * targets, distances and buckets in every row, at any batch size, whether the reduced batches
+   * are merged on the device or copied to the host and merged there.
+   *
+   * Each reduced batch must also be well formed on its own: owners ascending and unique, every
+   * run non-empty, at most `max_candidates` long, distance-ascending, one entry per bucket, and
+   * free of self edges.
+   */
+  void testReducedRecords()
+  {
+    auto params = make_params();
+    scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
+    detail::carve_stats stats;
+    auto leaves          = detail::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
+    const auto k         = static_cast<int64_t>(params.leaf_degree);
+    const auto hash_bits = static_cast<int32_t>(params.hash_bits);
+    const int64_t l_max  = params.max_candidates;
+    const size_t n_slots = static_cast<size_t>(ps.n_rows) * l_max;
+
+    auto records =
+      detail::leaf_pick_range(handle_, op.view(), op.norms_view(), leaves, k, 0, leaves.count());
+    const int64_t n_records = records.n_valid;
+    auto ref                = detail::make_accumulator(handle_, ps.n_rows, l_max);
+    {
+      auto sketches = detail::compute_sketches(handle_, op.view(), hash_bits, params.seed + 7);
+      rmm::device_uvector<int64_t> row_begin(ps.n_rows + 1, stream_);
+      detail::hash_prune_merge(
+        handle_,
+        raft::make_device_vector_view<const float, int64_t>(sketches.data(), ps.n_rows * hash_bits),
+        records,
+        params,
+        row_begin,
+        ref);
+    }
+
+    struct host_acc {
+      std::vector<detail::id_t> ids;
+      std::vector<float> dists;
+      std::vector<uint16_t> hashes;
+      std::vector<uint32_t> counts;
+    };
+    auto to_host = [&](const detail::accumulator& acc) {
+      host_acc h{std::vector<detail::id_t>(n_slots),
+                 std::vector<float>(n_slots),
+                 std::vector<uint16_t>(n_slots),
+                 std::vector<uint32_t>(ps.n_rows)};
+      raft::update_host(h.ids.data(), acc.ids.data(), n_slots, stream_);
+      raft::update_host(h.dists.data(), acc.dists.data(), n_slots, stream_);
+      raft::update_host(h.hashes.data(), acc.hashes.data(), n_slots, stream_);
+      raft::update_host(h.counts.data(), acc.counts.data(), ps.n_rows, stream_);
+      raft::resource::sync_stream(handle_);
+      return h;
+    };
+    const auto want = to_host(ref);
+
+    auto check_batch = [&](const detail::reduced_records& b) {
+      std::vector<detail::id_t> owners(b.n_runs);
+      std::vector<int64_t> offsets(b.n_runs + 1);
+      std::vector<detail::id_t> ids(b.n_entries);
+      std::vector<float> dists(b.n_entries);
+      std::vector<uint16_t> hashes(b.n_entries);
+      raft::update_host(owners.data(), b.owners.data(), owners.size(), stream_);
+      raft::update_host(offsets.data(), b.offsets.data(), offsets.size(), stream_);
+      raft::update_host(ids.data(), b.ids.data(), ids.size(), stream_);
+      raft::update_host(dists.data(), b.dists.data(), dists.size(), stream_);
+      raft::update_host(hashes.data(), b.hashes.data(), hashes.size(), stream_);
+      raft::resource::sync_stream(handle_);
+      ASSERT_EQ(offsets[0], 0);
+      ASSERT_EQ(offsets[b.n_runs], b.n_entries);
+      for (int64_t r = 0; r < b.n_runs; r++) {
+        if (r > 0) { ASSERT_LT(owners[r - 1], owners[r]) << "owners not ascending at run " << r; }
+        const int64_t len = offsets[r + 1] - offsets[r];
+        ASSERT_GE(len, 1) << "empty run " << r;
+        ASSERT_LE(len, l_max) << "run " << r << " longer than max_candidates";
+        std::set<uint16_t> buckets;
+        for (int64_t x = offsets[r]; x < offsets[r + 1]; x++) {
+          ASSERT_NE(ids[x], owners[r]) << "self edge in run " << r;
+          ASSERT_TRUE(buckets.insert(hashes[x]).second) << "bucket repeated in run " << r;
+          if (x > offsets[r]) { ASSERT_LE(dists[x - 1], dists[x]) << "run " << r << " unsorted"; }
+        }
+      }
+    };
+
+    const int64_t whole         = leaves.total();
+    const int64_t batch_sizes[] = {
+      whole, std::max<int64_t>(1, whole / 5), static_cast<int64_t>(ps.max_leaf_size)};
+    for (const int64_t max_members : batch_sizes) {
+      auto acc = detail::make_accumulator(handle_, ps.n_rows, l_max);
+      detail::reduce_stats st;
+      detail::for_each_reduced_batch(
+        handle_,
+        op.view(),
+        op.norms_view(),
+        leaves,
+        params,
+        max_members,
+        [&](const detail::reduced_records& b) {
+          check_batch(b);
+          detail::merge_reduced(handle_, b, hash_bits, acc);
+        },
+        &st);
+      ASSERT_FALSE(HasFatalFailure());
+      ASSERT_EQ(st.n_records, n_records) << "the hashed leaf join emitted a different record set";
+      ASSERT_LE(st.n_entries, st.n_records);
+      std::cout << "  reduced (" << max_members << " members/batch): " << st.n_batches
+                << " batches, " << st.n_records << " records -> " << st.n_entries << " entries ("
+                << static_cast<double>(st.n_entries) / static_cast<double>(st.n_records)
+                << ") over " << st.n_runs << " runs" << std::endl;
+
+      const auto got = to_host(acc);
+      for (int64_t p = 0; p < ps.n_rows; p++) {
+        ASSERT_EQ(got.counts[p], want.counts[p]) << "row " << p << " fill, " << max_members;
+        for (int64_t j = 0; j < static_cast<int64_t>(want.counts[p]); j++) {
+          const size_t s = static_cast<size_t>(p) * l_max + j;
+          ASSERT_EQ(got.ids[s], want.ids[s]) << "row " << p << " slot " << j;
+          ASSERT_EQ(got.dists[s], want.dists[s]) << "row " << p << " slot " << j;
+          ASSERT_EQ(got.hashes[s], want.hashes[s]) << "row " << p << " slot " << j;
+        }
+      }
+
+      // The host merge, fed the same batches through pinned copies, must leave the same rows.
+      constexpr int kHostThreads = 4;
+      auto host                  = detail::make_host_accumulator(ps.n_rows, l_max, kHostThreads);
+      auto scratch               = detail::make_host_merge_scratch(kHostThreads, hash_bits, l_max);
+      detail::host_reduced_batch staged;
+      detail::for_each_reduced_batch(handle_,
+                                     op.view(),
+                                     op.norms_view(),
+                                     leaves,
+                                     params,
+                                     max_members,
+                                     [&](const detail::reduced_records& b) {
+                                       detail::copy_reduced_to_host(handle_, b, staged);
+                                       detail::host_merge_batch(staged, host, scratch);
+                                     });
+      for (int64_t p = 0; p < ps.n_rows; p++) {
+        ASSERT_EQ(host.counts[p], want.counts[p]) << "host row " << p << " fill, " << max_members;
+        for (int64_t j = 0; j < static_cast<int64_t>(want.counts[p]); j++) {
+          const size_t s = static_cast<size_t>(p) * l_max + j;
+          ASSERT_EQ(host.ids[s], want.ids[s]) << "host row " << p << " slot " << j;
+          ASSERT_EQ(host.dists[s], want.dists[s]) << "host row " << p << " slot " << j;
+          ASSERT_EQ(host.hashes[s], want.hashes[s]) << "host row " << p << " slot " << j;
+        }
+      }
+      if (max_members != batch_sizes[1]) { continue; }
+
+      // The staged prune reads the pageable host reservoirs directly and, with the host-built
+      // order, must give the device prune's graph. A small staging buffer forces many batches.
+      host.release_hashes();
+      std::vector<detail::id_t> members(leaves.total());
+      raft::update_host(members.data(), leaves.members.data(), members.size(), stream_);
+      auto device_order = detail::build_prune_order(handle_, leaves, ps.n_rows);
+      raft::resource::sync_stream(handle_);
+      detail::prune_order_builder order_builder(ps.n_rows, leaves.count(), kHostThreads);
+      order_builder.add(0, leaves.count(), leaves.h_offsets.data(), members.data());
+      const auto host_order = order_builder.finish();
+
+      const int64_t degree = ps.graph_degree;
+      const size_t g_slots = static_cast<size_t>(ps.n_rows) * degree;
+      detail::staged_prune_options opts;
+      opts.staging_mib    = 1;
+      opts.max_batch_rows = 300;
+      for (const uint32_t witnesses : {0u, 4u}) {
+        auto p          = params;
+        p.max_witnesses = witnesses;
+        auto d_graph = raft::make_device_matrix<detail::id_t, int64_t>(handle_, ps.n_rows, degree);
+        detail::direct_edge_prune(handle_, ref, p, d_graph.view(), device_order.data());
+        std::vector<detail::id_t> want_graph(g_slots);
+        raft::update_host(want_graph.data(), d_graph.data_handle(), g_slots, stream_);
+        raft::resource::sync_stream(handle_);
+
+        std::vector<detail::id_t> got_graph(g_slots);
+        detail::direct_edge_prune_staged(
+          handle_,
+          detail::view_of(host),
+          host_order,
+          p,
+          raft::make_host_matrix_view<detail::id_t, int64_t>(got_graph.data(), ps.n_rows, degree),
+          opts);
+        ASSERT_EQ(got_graph, want_graph)
+          << "staged prune of host-merged reservoirs, witnesses " << witnesses;
+      }
+    }
+  }
+
+  /**
+   * Grouping round 0's buckets: groups are contiguous, ordered and cover every bucket; each one's
+   * counts are right, distinct points counted once however many of its buckets hold them; each
+   * fits its budget and is as large as the budget allows; a budget no bucket fits fails; and a dry
+   * run, which has no members to read, counts every membership as a row.
+   */
+  void testBucketGroups()
+  {
+    auto params = make_params();
+    if (ps.n_rows <= static_cast<int>(params.max_leaf_size)) { GTEST_SKIP(); }
+    scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
+    const auto plan0 = detail::plan_round0(params, ps.n_rows, ps.dim, ps.n_rows / 3);
+    auto workers     = detail::make_ooc_workers(handle_, 1, int64_t{1} << 30);
+    detail::round0_workspace ws(plan0, workers, 0);
+    detail::cpu_runs buckets;
+    detail::ooc_round0(params,
+                       plan0,
+                       detail::round0_device_source{op.view(), op.norms_view()},
+                       workers,
+                       ws,
+                       buckets);
+    const int64_t n_runs = buckets.count();
+    ASSERT_GT(n_runs, 1);
+
+    auto distinct = [&](int64_t lo, int64_t hi) {
+      std::vector<uint8_t> seen(ps.n_rows, 0);
+      int64_t n = 0;
+      for (int64_t i = buckets.h_offsets[lo]; i < buckets.h_offsets[hi]; i++) {
+        if (!seen[buckets.h_members[i]]) {
+          seen[buckets.h_members[i]] = 1;
+          n++;
+        }
+      }
+      return n;
+    };
+    int64_t largest_alone = 0;
+    for (int64_t r = 0; r < n_runs; r++) {
+      largest_alone = std::max(
+        largest_alone,
+        detail::bucket_group_bytes(params, ps.dim, buckets.size_of(r), buckets.size_of(r)));
+    }
+    const int64_t everything =
+      detail::bucket_group_bytes(params, ps.dim, ps.n_rows, buckets.total());
+
+    for (const int64_t budget : {largest_alone, (largest_alone + everything) / 2, everything}) {
+      const auto plan = detail::plan_bucket_groups(params, ps.n_rows, ps.dim, buckets, budget);
+      ASSERT_FALSE(plan.groups.empty());
+      std::cout << "  bucket groups at " << budget << " bytes: " << plan.groups.size()
+                << " groups over " << plan.n_buckets << " buckets (largest " << plan.max_bucket
+                << ", mean " << plan.mean_bucket << ")" << std::endl;
+      int64_t next = 0;
+      for (const auto& g : plan.groups) {
+        ASSERT_EQ(g.run_begin, next) << "groups are not contiguous";
+        ASSERT_GT(g.run_end, g.run_begin);
+        next = g.run_end;
+        ASSERT_EQ(g.n_members, buckets.h_offsets[g.run_end] - buckets.h_offsets[g.run_begin]);
+        ASSERT_EQ(g.n_unique, distinct(g.run_begin, g.run_end));
+        ASSERT_LE(g.bytes, budget);
+        ASSERT_EQ(g.bytes, detail::bucket_group_bytes(params, ps.dim, g.n_unique, g.n_members));
+        if (g.run_end < n_runs) {
+          const int64_t m = buckets.h_offsets[g.run_end + 1] - buckets.h_offsets[g.run_begin];
+          ASSERT_GT(
+            detail::bucket_group_bytes(params, ps.dim, distinct(g.run_begin, g.run_end + 1), m),
+            budget)
+            << "a group stopped short of what its budget held";
+        }
+      }
+      ASSERT_EQ(next, n_runs) << "the groups do not cover every bucket";
+      if (budget == everything) { ASSERT_EQ(plan.groups.size(), 1u); }
+
+      const auto dry = detail::plan_bucket_groups(params, ps.n_rows, ps.dim, buckets, budget, true);
+      for (const auto& g : dry.groups) {
+        ASSERT_EQ(g.n_unique, g.n_members) << "a dry run should count every membership";
+      }
+    }
+    EXPECT_THROW(detail::plan_bucket_groups(params, ps.n_rows, ps.dim, buckets, largest_alone - 1),
+                 raft::exception);
+  }
+
+  /**
+   * The bucket-batch stage, from round 0's buckets and a host fp16 operand, must build the device
+   * build's graph exactly, whether its groups are single buckets or the whole dataset.
+   */
+  void testBucketBatch()
+  {
+    auto params = make_params();
+    if (ps.n_rows <= static_cast<int>(params.max_leaf_size)) { GTEST_SKIP(); }
+    const int64_t n_rows = ps.n_rows;
+    const int64_t dim    = ps.dim;
+    const int64_t degree = ps.graph_degree;
+    std::vector<DataT> h_data(n_rows * dim);
+    raft::update_host(h_data.data(), database.data(), h_data.size(), stream_);
+    raft::resource::sync_stream(handle_);
+    auto device_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      static_cast<const DataT*>(database.data()), n_rows, dim);
+
+    for (const auto metric :
+         {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::CosineExpanded}) {
+      params.metric     = metric;
+      const bool cosine = metric == cuvs::distance::DistanceType::CosineExpanded;
+      auto g_device     = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
+      build_graph(handle_, params, device_view, g_device.view());
+      std::vector<IdxT> want(n_rows * degree);
+      raft::update_host(want.data(), g_device.data_handle(), want.size(), stream_);
+      raft::resource::sync_stream(handle_);
+
+      const auto plan0 = detail::plan_round0(params, n_rows, dim, n_rows / 3);
+      auto workers     = detail::make_ooc_workers(handle_, 2, int64_t{1} << 30);
+      detail::round0_workspace ws(plan0, workers, sizeof(DataT), true);
+      std::vector<half> host_operand(n_rows * dim);
+      detail::round0_host_source<DataT> src{h_data.data(), cosine};
+      src.host_operand_out = host_operand.data();
+      detail::cpu_runs buckets;
+      detail::ooc_round0(params, plan0, src, workers, ws, buckets);
+
+      int64_t one_bucket = 0;
+      for (int64_t r = 0; r < buckets.count(); r++) {
+        one_bucket =
+          std::max(one_bucket,
+                   detail::bucket_group_bytes(params, dim, buckets.size_of(r), buckets.size_of(r)));
+      }
+      for (const int64_t budget : {one_bucket, int64_t{0}}) {
+        std::vector<IdxT> got(n_rows * degree);
+        detail::bucket_batch_stats st;
+        detail::build_graph_bucket_batched(
+          handle_,
+          params,
+          host_operand.data(),
+          n_rows,
+          dim,
+          buckets,
+          raft::make_host_matrix_view<IdxT, int64_t>(got.data(), n_rows, degree),
+          nullptr,
+          nullptr,
+          budget,
+          &st);
+        std::cout << "  bucket batch (" << (cosine ? "cosine" : "L2") << ", budget " << budget
+                  << "): " << st.n_groups << " groups, "
+                  << static_cast<double>(st.staged_rows) / static_cast<double>(n_rows)
+                  << " rows staged per point" << std::endl;
+        if (budget > 0) {
+          ASSERT_GT(st.n_groups, 1) << "the small budget did not split the groups";
+        }
+        ASSERT_EQ(got, want) << "the bucket-batch stage built a different graph ("
+                             << (cosine ? "cosine" : "L2") << ", budget " << budget << ")";
+      }
+    }
+  }
+
+  /**
+   * The host prune order must be `build_prune_order`'s exactly, however the leaves are split
+   * into ranges and in whatever order the ranges arrive.
+   */
+  void testHostPruneOrder()
+  {
+    auto params = make_params();
+    scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
+    detail::carve_stats stats;
+    auto leaves       = detail::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
+    auto device_order = detail::build_prune_order(handle_, leaves, ps.n_rows);
+    std::vector<detail::id_t> want(device_order.size());
+    raft::update_host(want.data(), device_order.data(), want.size(), stream_);
+    std::vector<detail::id_t> members(leaves.total());
+    raft::update_host(members.data(), leaves.members.data(), members.size(), stream_);
+    raft::resource::sync_stream(handle_);
+    ASSERT_EQ(static_cast<int64_t>(want.size()), ps.n_rows);
+
+    const int64_t n_leaves = leaves.count();
+    const int64_t* offsets = leaves.h_offsets.data();
+    for (const int64_t per_range : {n_leaves, std::max<int64_t>(1, n_leaves / 7)}) {
+      for (const bool reversed : {false, true}) {
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (int64_t lo = 0; lo < n_leaves; lo += per_range) {
+          ranges.emplace_back(lo, std::min(n_leaves, lo + per_range));
+        }
+        if (reversed) { std::reverse(ranges.begin(), ranges.end()); }
+        detail::prune_order_builder builder(ps.n_rows, n_leaves, 4);
+        for (const auto& [lo, hi] : ranges) {
+          builder.add(lo, hi, offsets, members.data() + offsets[lo]);
+        }
+        ASSERT_EQ(builder.finish(), want)
+          << "host prune order differs, " << per_range << " leaves per range"
+          << (reversed ? ", ranges reversed" : "");
+      }
+    }
+  }
+
+  /**
+   * The out-of-core prunes run the device kernel over the same rows, so at every witness limit
+   * they must reproduce the device graph bit for bit, whatever the batching.
+   *
+   * The staged path runs twice: with its defaults, which take the whole dataset in one batch at
+   * this size, and with a one-MiB staging buffer and a small row cap, which force many batches,
+   * several planner chunks, and both ways a batch can close. One workspace serves every call, as
+   * it would for a caller pruning repeatedly.
+   *
+   * The witness limit itself is checked against its two equivalences: 0 and any value of at
+   * least `max_candidates` both mean no limit. Every limited graph must also be a valid one, and
+   * the staged path must reproduce it while staging only the rows the limit lets it scan.
+   */
+  void testOutOfCorePrune()
+  {
+    auto params = make_params();
+    scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
+    detail::carve_stats stats;
+    auto leaves  = detail::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
+    auto records = detail::leaf_pick_range(
+      handle_, op.view(), op.norms_view(), leaves, params.leaf_degree, 0, leaves.count());
+    auto acc         = hash_prune_all(handle_, op.view(), records, params);
+    auto prune_order = detail::build_prune_order(handle_, leaves, ps.n_rows);
+    ASSERT_EQ(static_cast<int64_t>(prune_order.size()), ps.n_rows);
+
+    const int64_t degree = ps.graph_degree;
+    const size_t n_slots = static_cast<size_t>(ps.n_rows) * degree;
+    std::vector<detail::id_t> h_order(ps.n_rows);
+    raft::update_host(h_order.data(), prune_order.data(), h_order.size(), stream_);
+    auto host_rs = detail::copy_reservoirs_to_host(handle_, acc);
+
+    auto device_graph = [&](const index_params& p) {
+      auto g = raft::make_device_matrix<detail::id_t, int64_t>(handle_, ps.n_rows, degree);
+      detail::direct_edge_prune(handle_, acc, p, g.view(), prune_order.data());
+      std::vector<IdxT> h(n_slots);
+      raft::update_host(h.data(), g.data_handle(), h.size(), stream_);
+      raft::resource::sync_stream(handle_);
+      return h;
+    };
+
+    auto pinned       = raft::make_pinned_matrix<detail::id_t, int64_t>(handle_, ps.n_rows, degree);
+    auto pinned_graph = [&]() {
+      return std::vector<IdxT>(pinned.data_handle(), pinned.data_handle() + n_slots);
+    };
+    auto host_view =
+      raft::make_host_matrix_view<detail::id_t, int64_t>(pinned.data_handle(), ps.n_rows, degree);
+
+    detail::staged_prune_options tiny;
+    tiny.staging_mib    = 1;
+    tiny.max_batch_rows = 97;
+    detail::staged_prune_workspace ws_default(handle_, ps.n_rows, acc.l_max, degree);
+    detail::staged_prune_workspace ws_tiny(handle_, ps.n_rows, acc.l_max, degree, tiny);
+
+    const auto unlimited = device_graph(params);
+    const auto l_max     = static_cast<uint32_t>(acc.l_max);
+    for (const uint32_t w : {0u, 1u, 4u, static_cast<uint32_t>(degree), l_max, l_max + 5u}) {
+      auto p               = params;
+      p.max_witnesses      = w;
+      const auto reference = device_graph(p);
+      if (w == 0 || w >= l_max) {
+        ASSERT_EQ(reference, unlimited) << "max_witnesses=" << w << " should mean no limit";
+      }
+      checkGraphStructure(reference);
+
+      std::fill(pinned.data_handle(), pinned.data_handle() + n_slots, detail::kInvalidId);
+      detail::direct_edge_prune_zero_copy(handle_,
+                                          host_rs,
+                                          p,
+                                          raft::make_pinned_matrix_view<detail::id_t, int64_t>(
+                                            pinned.data_handle(), ps.n_rows, degree),
+                                          prune_order.data());
+      raft::resource::sync_stream(handle_);
+      ASSERT_EQ(pinned_graph(), reference) << "zero-copy prune differs at max_witnesses=" << w;
+
+      for (auto* ws : {&ws_default, &ws_tiny}) {
+        std::fill(pinned.data_handle(), pinned.data_handle() + n_slots, detail::kInvalidId);
+        const auto st =
+          detail::direct_edge_prune_staged(handle_, host_rs, h_order, p, host_view, *ws);
+        ASSERT_EQ(pinned_graph(), reference) << "staged prune differs at max_witnesses=" << w
+                                             << " over " << st.n_batches << " batches";
+        if (ws == &ws_tiny) { ASSERT_GT(st.n_batches, 1) << "the tiny workspace never batched"; }
+        if (w > 0 && w < l_max) {
+          ASSERT_LE(st.staged_rows, static_cast<int64_t>(ps.n_rows) * (w + 1))
+            << "staged more rows than max_witnesses=" << w << " lets the prune scan";
+        }
+      }
+    }
+
+    // Without a row order the staged path takes rows in id order, which must not matter either.
+    std::fill(pinned.data_handle(), pinned.data_handle() + n_slots, detail::kInvalidId);
+    detail::direct_edge_prune_staged(handle_, host_rs, {}, params, host_view, ws_tiny);
+    ASSERT_EQ(pinned_graph(), unlimited) << "staged prune in id order differs";
+  }
+
+  /**
+   * The out-of-core round 0 must carve exactly the in-core round 0's buckets, wherever the rows
+   * live, however the chunks fall to workers, and for both metrics; and a build that continues
+   * from its buckets must end in exactly the in-core graph.
+   *
+   * Every source runs: the device-resident scoring operand, and host rows of the fixture's type,
+   * staged through pinned memory and straight from pageable memory, with the workers taking turns
+   * on the device and running freely, on workers sized by `size_round0`. Float rows also run with
+   * an asserted peak, which must be exact when right and rejected when too low.
+   */
+  void testOutOfCoreRound0()
+  {
+    auto params = make_params();
+    if (ps.n_rows <= static_cast<int>(params.max_leaf_size)) { GTEST_SKIP(); }
+    const int64_t n_rows = ps.n_rows;
+    const int64_t dim    = ps.dim;
+    std::vector<DataT> h_data(n_rows * dim);
+    raft::update_host(h_data.data(), database.data(), h_data.size(), stream_);
+    raft::resource::sync_stream(handle_);
+
+    for (const auto metric :
+         {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::CosineExpanded}) {
+      const bool cosine = metric == cuvs::distance::DistanceType::CosineExpanded;
+      params.metric     = metric;
+
+      // The scoring operand `build_graph` makes for this metric.
+      rmm::device_uvector<half> operand(n_rows * dim, stream_);
+      if (cosine) {
+        raft::launch_kernel(handle_,
+                            n_rows,
+                            256,
+                            detail::normalize_rows_to_half_kernel<DataT, 256>,
+                            static_cast<const DataT*>(database.data()),
+                            operand.data(),
+                            n_rows,
+                            dim);
+      } else {
+        detail::cast_to_half(
+          handle_, static_cast<const DataT*>(database.data()), operand.data(), n_rows * dim);
+      }
+      rmm::device_uvector<float> norms(n_rows, stream_);
+      detail::row_norms(operand.data(), n_rows, dim, norms.data(), stream_.get());
+      auto data_view = raft::make_device_matrix_view<const half, int64_t, raft::row_major>(
+        operand.data(), n_rows, dim);
+      auto norms_view = raft::make_device_vector_view<const float, int64_t>(norms.data(), n_rows);
+
+      const int64_t n_leaders = std::clamp<int64_t>(
+        static_cast<int64_t>(params.leader_fraction * static_cast<float>(n_rows)),
+        params.fanout_level0,
+        std::min<int64_t>(params.max_leaders, n_rows));
+      const detail::round_config cfg0{
+        static_cast<int64_t>(params.fanout_level0),
+        params.max_leaf_size,
+        std::max<int64_t>(1, n_rows * params.fanout_level0 / n_leaders),
+        n_leaders};
+      detail::runs all(stream_);
+      all.members.resize(n_rows, stream_);
+      raft::linalg::map_offset(
+        handle_,
+        raft::make_device_vector_view<detail::id_t, int64_t>(all.members.data(), n_rows),
+        raft::cast_op<detail::id_t>{});
+      detail::set_layout(handle_, all, std::vector<int64_t>{0, n_rows}, std::vector<int64_t>{0});
+      detail::runs in_core(stream_);
+      detail::assign_then_sort_round(
+        handle_, data_view, norms_view, all, cfg0, params.seed, in_core);
+      std::vector<detail::id_t> expect(in_core.members.size());
+      raft::update_host(expect.data(), in_core.members.data(), expect.size(), stream_);
+      raft::resource::sync_stream(handle_);
+
+      // About five chunks, so the chunk loop, its last partial chunk and two workers all run. A
+      // chunk is at least one top-k segment, which at a few thousand rows is the whole dataset.
+      const auto plan = detail::plan_round0(params, n_rows, dim, n_rows / 5);
+      if (n_rows >= 50000) { ASSERT_GT(plan.n_chunks(), 1); }
+      auto workers = detail::make_ooc_workers(handle_, 2, int64_t{1} << 30);
+
+      auto expect_same = [&](const char* what, const detail::cpu_runs& got) {
+        ASSERT_EQ(got.h_offsets, in_core.h_offsets) << what << " bucket offsets differ";
+        ASSERT_EQ(std::vector<detail::id_t>(got.h_members.begin(), got.h_members.end()), expect)
+          << what << " bucket members differ";
+        ASSERT_EQ(static_cast<int64_t>(got.h_bucket.size()), in_core.count()) << what;
+      };
+      auto check = [&](const char* what, int64_t input_bytes, auto&& source) {
+        detail::round0_workspace ws(plan, workers, input_bytes);
+        for (const bool turns : {true, false}) {
+          detail::cpu_runs got;
+          detail::ooc_round0(params, plan, source, workers, ws, got, nullptr, turns);
+          expect_same(what, got);
+        }
+      };
+      check("device", 0, detail::round0_device_source{data_view, norms_view});
+      check("host pinned",
+            sizeof(DataT),
+            detail::round0_host_source<DataT>{h_data.data(), cosine, 0.0f, true});
+      check("host pageable",
+            sizeof(DataT),
+            detail::round0_host_source<DataT>{h_data.data(), cosine, 0.0f, false});
+
+      // Copied back to the host, the converted rows are `build_graph`'s operand bit for bit.
+      {
+        std::vector<half> want(n_rows * dim);
+        raft::update_host(want.data(), operand.data(), want.size(), stream_);
+        raft::resource::sync_stream(handle_);
+        detail::round0_workspace ws(plan, workers, sizeof(DataT), true);
+        std::vector<half> got_operand(n_rows * dim);
+        detail::round0_host_source<DataT> src{h_data.data(), cosine};
+        src.host_operand_out = got_operand.data();
+        detail::cpu_runs got;
+        detail::ooc_round0(params, plan, src, workers, ws, got);
+        expect_same("host operand", got);
+        ASSERT_EQ(0, std::memcmp(got_operand.data(), want.data(), want.size() * sizeof(half)))
+          << "the host operand differs from build_graph's";
+      }
+
+      // Workers sized by the planner from a budget rather than by hand.
+      const auto sized =
+        detail::size_round0(params, n_rows, dim, sizeof(DataT), int64_t{2} << 30, 2);
+      auto sized_workers =
+        detail::make_ooc_workers(handle_, sized.n_workers, sized.pool_bytes * sized.n_workers);
+      {
+        detail::round0_workspace ws(sized.plan, sized_workers, sizeof(DataT));
+        detail::cpu_runs got;
+        detail::ooc_round0(params,
+                           sized.plan,
+                           detail::round0_host_source<DataT>{h_data.data(), cosine},
+                           sized_workers,
+                           ws,
+                           got);
+        expect_same("auto-sized", got);
+      }
+
+      if constexpr (std::is_same_v<DataT, float>) {
+        if (!cosine) {
+          float peak = 0.0f;
+          for (const float v : h_data) {
+            peak = std::max(peak, std::abs(v));
+          }
+          detail::round0_workspace ws(plan, workers, sizeof(float));
+          detail::cpu_runs got;
+          const auto measured =
+            detail::ooc_round0(params,
+                               plan,
+                               detail::round0_host_source<float>{h_data.data(), false},
+                               workers,
+                               ws,
+                               got);
+          ASSERT_EQ(measured.peak, peak) << "the reduced peak is not the dataset's";
+          ASSERT_EQ(measured.scale, detail::half_cast_scale(peak));
+          detail::ooc_round0(params,
+                             plan,
+                             detail::round0_host_source<float>{h_data.data(), false, peak},
+                             workers,
+                             ws,
+                             got);
+          expect_same("asserted peak", got);
+          // Low enough that some element overflows half at the scale it implies.
+          EXPECT_THROW(
+            detail::ooc_round0(params,
+                               plan,
+                               detail::round0_host_source<float>{h_data.data(), false, 1e-6f},
+                               workers,
+                               ws,
+                               got),
+            raft::exception);
+        }
+      }
+
+      // The build continued from the out-of-core buckets ends exactly where the in-core one does,
+      // leaves first and then the graph.
+      if (!cosine) {
+        detail::round0_workspace ws(plan, workers, sizeof(DataT));
+        detail::cpu_runs got;
+        detail::ooc_round0(
+          params, plan, detail::round0_host_source<DataT>{h_data.data()}, workers, ws, got);
+        detail::carve_stats stats_ooc, stats_core;
+        auto leaves_ooc = detail::ball_carve(
+          handle_, data_view, norms_view, params, stats_ooc, detail::to_device_runs(handle_, got));
+        auto leaves_core = detail::ball_carve(handle_, data_view, norms_view, params, stats_core);
+        ASSERT_EQ(leaves_ooc.h_offsets, leaves_core.h_offsets);
+        ASSERT_EQ(leaves_ooc.h_bucket, leaves_core.h_bucket);
+        std::vector<detail::id_t> m_ooc(leaves_ooc.members.size()),
+          m_core(leaves_core.members.size());
+        raft::update_host(m_ooc.data(), leaves_ooc.members.data(), m_ooc.size(), stream_);
+        raft::update_host(m_core.data(), leaves_core.members.data(), m_core.size(), stream_);
+        raft::resource::sync_stream(handle_);
+        ASSERT_EQ(m_ooc, m_core) << "leaves carved from the out-of-core round 0 differ";
+
+        const int64_t degree = ps.graph_degree;
+        auto g_ooc  = raft::make_device_matrix<detail::id_t, int64_t>(handle_, n_rows, degree);
+        auto g_core = raft::make_device_matrix<detail::id_t, int64_t>(handle_, n_rows, degree);
+        detail::build_graph_from_leaves(
+          handle_, params, data_view, norms_view, leaves_ooc, g_ooc.view());
+        detail::build_graph<DataT>(handle_,
+                                   params,
+                                   raft::make_device_matrix_view<const DataT, int64_t>(
+                                     static_cast<const DataT*>(database.data()), n_rows, dim),
+                                   g_core.view());
+        std::vector<detail::id_t> h_ooc(n_rows * degree), h_core(n_rows * degree);
+        raft::update_host(h_ooc.data(), g_ooc.data_handle(), h_ooc.size(), stream_);
+        raft::update_host(h_core.data(), g_core.data_handle(), h_core.size(), stream_);
+        raft::resource::sync_stream(handle_);
+        ASSERT_EQ(h_ooc, h_core) << "the graph built from the out-of-core round 0 differs";
+      }
+    }
+  }
+
+  /**
+   * The host-dataset overload must build exactly the graph the device-dataset overload builds from
+   * the same rows, under both metrics.
+   */
+  void testHostDataset()
+  {
+    const int64_t n_rows = ps.n_rows;
+    const int64_t dim    = ps.dim;
+    const int64_t degree = ps.graph_degree;
+    std::vector<DataT> h_data(n_rows * dim);
+    raft::update_host(h_data.data(), database.data(), h_data.size(), stream_);
+    raft::resource::sync_stream(handle_);
+    auto device_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      static_cast<const DataT*>(database.data()), n_rows, dim);
+    auto host_view = raft::make_host_matrix_view<const DataT, int64_t>(h_data.data(), n_rows, dim);
+
+    // The host-dataset build runs the out-of-core back half: HashPrune into host reservoirs and
+    // the staged prune into a host graph. Every path must still give the device build's graph,
+    // with and without a witness limit, whether the graph lands on the device or the host.
+    for (const auto metric :
+         {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::CosineExpanded}) {
+      for (const uint32_t witnesses : {0u, 4u}) {
+        auto params          = make_params();
+        params.metric        = metric;
+        params.max_witnesses = witnesses;
+        auto g_device        = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
+        auto g_host          = raft::make_device_matrix<IdxT, int64_t>(handle_, n_rows, degree);
+        build_graph(handle_, params, device_view, g_device.view());
+        build_graph(handle_, params, host_view, g_host.view());
+        std::vector<IdxT> a(n_rows * degree), b(n_rows * degree), c(n_rows * degree);
+        raft::update_host(a.data(), g_device.data_handle(), a.size(), stream_);
+        raft::update_host(b.data(), g_host.data_handle(), b.size(), stream_);
+        raft::resource::sync_stream(handle_);
+        build_graph(handle_,
+                    params,
+                    host_view,
+                    raft::make_host_matrix_view<IdxT, int64_t>(c.data(), n_rows, degree));
+        ASSERT_EQ(a, b) << "host and device datasets built different graphs (metric "
+                        << static_cast<int>(metric) << ", witnesses " << witnesses << ")";
+        ASSERT_EQ(a, c) << "the host-graph overload built a different graph (metric "
+                        << static_cast<int>(metric) << ", witnesses " << witnesses << ")";
+      }
+    }
   }
 
   /**

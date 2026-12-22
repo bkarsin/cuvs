@@ -37,6 +37,10 @@ TEST_P(AnnGpipnnTestF16_U32, CosineRecall)
 // asserts is as exact here as it is on floats.
 TEST_P(AnnGpipnnTestF16_U32, CosineScaleInvariance) { this->testCosineScaleInvariance(); }
 TEST_P(AnnGpipnnTestF16_U32, Determinism) { this->testDeterminism(); }
+TEST_P(AnnGpipnnTestF16_U32, OutOfCoreRound0) { this->testOutOfCoreRound0(); }
+TEST_P(AnnGpipnnTestF16_U32, HostDataset) { this->testHostDataset(); }
+TEST_P(AnnGpipnnTestF16_U32, ReducedRecords) { this->testReducedRecords(); }
+TEST_P(AnnGpipnnTestF16_U32, BucketBatch) { this->testBucketBatch(); }
 
 INSTANTIATE_TEST_CASE_P(AnnGpipnnTest, AnnGpipnnTestF16_U32, ::testing::ValuesIn(inputs));
 

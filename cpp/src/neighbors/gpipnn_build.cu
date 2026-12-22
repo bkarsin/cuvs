@@ -51,4 +51,68 @@ void build_graph(raft::resources const& res,
   cuvs::neighbors::experimental::gpipnn::build_graph<uint8_t>(res, params, dataset, graph);
 }
 
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<float>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<half>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<int8_t>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<uint8_t>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<float>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<half>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<int8_t>(res, params, dataset, graph);
+}
+
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
+                 raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+{
+  cuvs::neighbors::experimental::gpipnn::build_graph<uint8_t>(res, params, dataset, graph);
+}
+
 }  // namespace cuvs::neighbors::experimental::gpipnn
