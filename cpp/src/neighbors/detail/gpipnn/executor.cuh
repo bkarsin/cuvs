@@ -34,6 +34,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <utility>
@@ -41,6 +43,30 @@
 #include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
+
+template<typename T>
+struct atomic_queue {
+  [[nodiscard]] auto push(T&& item) -> T&
+  {
+    std::scoped_lock lock(mutex_);
+    return items_.emplace(std::forward<T>(item));
+  }
+
+  // Pop the front only after the jobs borrowing that round finish. Appending other
+  // rounds does not invalidate references into the queue.
+  [[nodiscard]] auto pop() -> std::optional<T>
+  {
+    std::scoped_lock lock(mutex_);
+    if (items_.empty()) { return std::nullopt; }
+    std::optional<T> item{std::move(items_.front())};
+    items_.pop();
+    return item;
+  }
+
+  private:
+  std::mutex mutex_;
+  std::queue<T> items_;
+};
 
 class build_executor {
   friend void dispatch_worker_job(build_executor& executor, cpu_job& job);
@@ -92,7 +118,11 @@ class build_executor {
     }
   }
 
-  void execute(cpu_job& job) const { job.execute_impl(); }
+  void execute(cpu_job& job)
+  {
+    job.execute_impl();
+    job.accept(*this);
+  }
 
   void execute(gpu_job& job)
   {
@@ -101,50 +131,7 @@ class build_executor {
     job.accept(*this);
   }
 
-  void visit(single_stage_ball_carve& job)
-  {
-    // Empty carves produce no output and leave the event unrecorded.
-    if (!job.out_slot_begin_) { return; }
-
-    const auto completion_event = job.completion_event_.value();
-    RAFT_CUDA_TRY(cudaStreamWaitEvent(
-      host_callback_stream_.value(), completion_event, cudaEventWaitDefault));
-
-    struct host_callback_state {
-      cpu_work_queue& queue;
-      std::unique_ptr<cpu_job> job;
-      // Retain the pageable copy source until the stream dependency has completed.
-      std::vector<id_t> host_members;
-    };
-    auto callback_state = std::make_unique<host_callback_state>(
-      host_callback_state{.queue = cpu_queue_, .job = nullptr, .host_members = {}});
-    // Register the child before the GPU job can be destroyed, keeping the build's
-    // synchronizer nonzero even while the callback is waiting for the copy.
-    callback_state->job = std::make_unique<ball_gather_finalize>(
-      job.synchronizer_,
-      std::move(*job.out_pinned_resource_),
-      std::move(*job.out_host_values_),
-      std::move(*job.out_slot_begin_));
-    if (auto* leaves = std::get_if<cpu_runs>(&job.carve_round_.leaves)) {
-      callback_state->host_members = std::move(leaves->h_members); // move so that the data can be freed once the data is fully processed
-    }
-
-    auto stage_ball_carve_finalize = [](void* data) noexcept {
-      auto state = std::unique_ptr<host_callback_state>{static_cast<host_callback_state*>(data)};
-      state->queue.push_job(std::move(state->job));
-    };
-    // The callback may run immediately, so transfer ownership before the launch.
-    auto* data = callback_state.release();
-    const auto status =
-      cudaLaunchHostFunc(host_callback_stream_.value(), stage_ball_carve_finalize, data);
-    if (status != cudaSuccess) {
-      callback_state.reset(data);
-      RAFT_CUDA_TRY_NO_THROW(cudaEventSynchronize(completion_event));
-      RAFT_CUDA_TRY(status);
-    }
-
-    log_message("Staged single_stage_ball_carve job");
-  }
+  void visit(single_stage_ball_carve& job);
 
   raft::resources const& res_;
   const index_params params_;
@@ -157,16 +144,15 @@ class build_executor {
   std::vector<std::thread> cpu_threads_;
   std::thread gpu_thread_;
 
+  // Ball Carve Workspace
   std::vector<round_config> round_configs_;
   round_config default_round_config_{};
-  std::queue<ball_carve_round> pending_carve_rounds_;
+  atomic_queue<ball_carve_round> pending_carve_rounds_;
 };
 
 inline void dispatch_worker_job(build_executor& executor, cpu_job& job) { executor.execute(job); } // TODO(sdickman) define this worker logic cleaner in terms of the headers
 
 inline void dispatch_worker_job(build_executor& executor, gpu_job& job) { executor.execute(job); }
-
-inline void single_stage_ball_carve::accept(build_executor& executor) { executor.visit(*this); }
 
 template <typename DataT>
 void build_executor::build_pipnn(
@@ -208,7 +194,8 @@ void build_executor::build_pipnn(
   for (int64_t chunk_idx = 0; chunk_idx < init_chunks; ++chunk_idx) {
     // Give the first chunk the remainder.
     const int64_t size = chunk_size + (chunk_idx == 0 ? remainder : 0);
-    auto& chunk        = initial_runs.emplace_back(gpu_alloc_stream, workspace_mr);
+    if (size == 0) { break; }
+    auto& chunk = initial_runs.emplace_back(gpu_alloc_stream, workspace_mr);
     chunk.members.resize(size, gpu_alloc_stream);
     raft::linalg::map_offset(
       res,
@@ -218,13 +205,14 @@ void build_executor::build_pipnn(
     begin += size;
   }
 
-  // Round 0's leader count: sized by rate, floored at the fanout and capped by `max_leaders`.
-  // The cap is what keeps the top level from widening, since round 0 scores every point against
-  // every leader and so costs `n_rows * n_leaders * dim`.
-  const int64_t n_leaders =
-    std::clamp<int64_t>(static_cast<int64_t>(params_.leader_fraction * static_cast<float>(n_rows)),
-                        params_.fanout_level0,
-                        std::min<int64_t>(params_.max_leaders, n_rows));
+  // Round 0's leader count is sized by rate, floored at the fanout when enough rows exist,
+  // and capped by both `max_leaders` and the number of rows. The cap bounds the cost of scoring
+  // every point against every leader at the top level: `n_rows * n_leaders * dim`.
+  const auto leader_cap   = std::min<int64_t>(params_.max_leaders, n_rows);
+  const auto leader_floor = std::min<int64_t>(params_.fanout_level0, leader_cap);
+  const auto requested_leaders =
+    static_cast<int64_t>(params_.leader_fraction * static_cast<float>(n_rows));
+  const auto n_leaders = std::clamp(requested_leaders, leader_floor, leader_cap);
 
   const int64_t target_leaf_size =
     (static_cast<int64_t>(params_.min_leaf_size) + params_.max_leaf_size) / 2;
@@ -267,28 +255,44 @@ void build_executor::build_pipnn(
   }
   auto leaders_view = raft::make_device_vector_view<const id_t, int64_t>(leaders.data(), n_leaders);
 
+  constexpr std::size_t kInitialRound = 0;
+  // All initial chunks contribute to the same next round.
+  // TODO(sdickman): Pass only the round number, without the round configs.
+  auto& output_ball = pending_carve_rounds_.push(
+    ball_carve_round{.leaves         = cpu_runs{},
+                     .round          = kInitialRound + 1,
+                     .round_configs  = round_configs_,
+                     .default_config = default_round_config_});
+
+  try {
     for (auto& chunk : initial_runs) {
-        ball_carve_round init_ball{.leaves         = std::move(chunk),
-                                    .round          = 0,
-                                    .round_configs  = round_configs_,
-                                    .default_config = default_round_config_};
-        gpu_queue_.push_job(std::make_unique<single_stage_ball_carve>(job_synchronizer_,
-                                                                    std::move(init_ball),
-                                                                    leaders_view,
-                                                                    scoring_view,
-                                                                    norms_view,
-                                                                    params_.seed,
-                                                                    device_buffer,
-                                                                    pinned_host_pool));
+      ball_carve_round init_ball{.leaves         = std::move(chunk),
+                                 .round          = kInitialRound,
+                                 .round_configs  = round_configs_,
+                                 .default_config = default_round_config_};
+      gpu_queue_.push_job(std::make_unique<single_stage_ball_carve>(job_synchronizer_,
+                                                                   std::move(init_ball),
+                                                                   output_ball,
+                                                                   leaders_view,
+                                                                   scoring_view,
+                                                                   norms_view,
+                                                                   params_.seed,
+                                                                   device_buffer,
+                                                                   pinned_host_pool));
     }
+  } catch (...) {
+    // Already-submitted jobs still borrow the build's local buffers.
     job_synchronizer_.synchronize();
+    throw;
+  }
+  job_synchronizer_.synchronize();
 
     // The leaf join merges candidate records into HashPrune's reservoir in batches.
     auto acc = make_accumulator(res, n_rows, params_.max_candidates);
     runs leaves{gpu_alloc_stream, workspace_mr};
     gpu_queue_.push_job(
     std::make_unique<ball_carve_hash_prune_gpu_job<decltype(scoring_view), decltype(norms_view)>>(
-        job_synchronizer_, params_, scoring_view, norms_view, acc, leaves));
+        job_synchronizer_, output_ball, params_, scoring_view, norms_view, acc, leaves));
     job_synchronizer_.synchronize();
 
     auto prune_order = build_prune_order(res, leaves, n_rows);
@@ -306,6 +310,55 @@ void build_executor::build_pipnn(
     params_,
     graph,
     static_cast<int64_t>(prune_order.size()) == n_rows ? prune_order.data() : nullptr);
+}
+
+inline void single_stage_ball_carve::accept(build_executor& executor) { executor.visit(*this); } // TODO(sdickman) define this worker logic cleaner in terms of the headers
+
+inline void build_executor::visit(single_stage_ball_carve& job)
+{
+  // Empty carves produce no output and leave the event unrecorded.
+  if (!job.out_slot_begin_) { return; }
+
+  const auto completion_event = job.completion_event_.value();
+  RAFT_CUDA_TRY(cudaStreamWaitEvent(
+    host_callback_stream_.value(), completion_event, cudaEventWaitDefault));
+
+  struct host_callback_state {
+    cpu_work_queue& queue;
+    std::unique_ptr<cpu_job> job;
+    // Retain the pageable copy source until the stream dependency has completed.
+    std::vector<id_t> host_members;
+  };
+  auto callback_state = std::make_unique<host_callback_state>(
+    host_callback_state{.queue = cpu_queue_, .job = nullptr, .host_members = {}});
+  // Register the child before the GPU job can be destroyed, keeping the build's
+  // synchronizer nonzero even while the callback is waiting for the copy.
+  callback_state->job = std::make_unique<ball_gather_finalize>(
+    job.synchronizer_,
+    job.output_round_,
+    std::move(*job.out_pinned_resource_),
+    std::move(*job.out_host_values_),
+    std::move(*job.out_slot_begin_));
+  if (auto* leaves = std::get_if<cpu_runs>(&job.carve_round_.leaves)) {
+    // Move the data so it can be freed once it has been fully processed.
+    callback_state->host_members = std::move(leaves->h_members);
+  }
+
+  auto stage_ball_carve_finalize = [](void* data) noexcept {
+    auto state = std::unique_ptr<host_callback_state>{static_cast<host_callback_state*>(data)};
+    state->queue.push_job(std::move(state->job));
+  };
+  // The callback may run immediately, so transfer ownership before the launch.
+  auto* data = callback_state.release();
+  const auto status =
+    cudaLaunchHostFunc(host_callback_stream_.value(), stage_ball_carve_finalize, data);
+  if (status != cudaSuccess) {
+    callback_state.reset(data);
+    RAFT_CUDA_TRY_NO_THROW(cudaEventSynchronize(completion_event));
+    RAFT_CUDA_TRY(status);
+  }
+
+  log_message("Staged single_stage_ball_carve job");
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

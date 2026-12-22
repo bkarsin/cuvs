@@ -42,6 +42,7 @@ class single_stage_ball_carve final : public gpu_job {
  public:
   single_stage_ball_carve(compute_job_synchronizer& synchronizer,
                           ball_carve_round&& carve_round,
+                          ball_carve_round& output_round,
                           raft::device_vector_view<const id_t, int64_t> leaders,
                           raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
                           raft::device_vector_view<const float, int64_t> norms,
@@ -50,6 +51,7 @@ class single_stage_ball_carve final : public gpu_job {
                           pinned_pool& pinned_host_pool)
     : gpu_job{synchronizer},
       carve_round_{std::move(carve_round)},
+      output_round_{output_round},
       leaders_{leaders},
       dataset_{dataset},
       norms_{norms},
@@ -277,6 +279,7 @@ class single_stage_ball_carve final : public gpu_job {
   }
 
   ball_carve_round carve_round_;
+  ball_carve_round& output_round_;
   raft::device_vector_view<const id_t, int64_t> leaders_;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;
   raft::device_vector_view<const float, int64_t> norms_;

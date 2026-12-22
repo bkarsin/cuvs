@@ -151,12 +151,14 @@ template <typename ScoringViewT, typename NormsViewT>
 class ball_carve_hash_prune_gpu_job final : public gpu_job {
  public:
   ball_carve_hash_prune_gpu_job(compute_job_synchronizer& synchronizer,
+                                const ball_carve_round& input_round,
                                 const index_params& params,
                                 ScoringViewT scoring_view,
                                 NormsViewT norms_view,
                                 accumulator& acc,
                                 runs& leaves)
     : gpu_job{synchronizer},
+      input_round_{input_round},
       params_{params},
       scoring_view_{scoring_view},
       norms_view_{norms_view},
@@ -173,6 +175,7 @@ class ball_carve_hash_prune_gpu_job final : public gpu_job {
     auto stream          = raft::resource::get_cuda_stream(compute_res).get();
     const int64_t n_rows = scoring_view_.extent(0);
 
+    // Keep the full carve until the staged finalizer populates input_round_.
     carve_stats stats;
     leaves_ = ball_carve(compute_res, scoring_view_, norms_view_, params_, stats);
     RAFT_LOG_DEBUG(
@@ -234,6 +237,7 @@ class ball_carve_hash_prune_gpu_job final : public gpu_job {
     raft::resource::sync_stream(compute_res);
   }
 
+  const ball_carve_round& input_round_;
   const index_params& params_;
   ScoringViewT scoring_view_;
   NormsViewT norms_view_;

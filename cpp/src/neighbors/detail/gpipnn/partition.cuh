@@ -589,13 +589,13 @@ inline auto ball_carve(raft::resources const& res,
   // A dataset that already fits in one leaf needs no carving.
   if (n_rows <= max_leaf) { return cur; }
 
-  // Round 0's leader count: sized by rate, floored at the fanout and capped by `max_leaders`.
-  // The cap is what keeps the top level from widening, since round 0 scores every point against
-  // every leader and so costs `n_rows * n_leaders * dim`.
-  const int64_t n_leaders =
-    std::clamp<int64_t>(static_cast<int64_t>(params.leader_fraction * static_cast<float>(n_rows)),
-                        params.fanout_level0,
-                        std::min<int64_t>(params.max_leaders, n_rows));
+  // Round 0 sizes the sample by rate and floors it at the fanout when enough rows exist.
+  // Capping it by `max_leaders` and the number of rows bounds the top-level scoring cost.
+  const auto leader_cap   = std::min<int64_t>(params.max_leaders, n_rows);
+  const auto leader_floor = std::min<int64_t>(params.fanout_level0, leader_cap);
+  const auto requested_leaders =
+    static_cast<int64_t>(params.leader_fraction * static_cast<float>(n_rows));
+  const auto n_leaders = std::clamp(requested_leaders, leader_floor, leader_cap);
 
   auto config_for = [&](int64_t round) -> round_config {
     switch (round) {

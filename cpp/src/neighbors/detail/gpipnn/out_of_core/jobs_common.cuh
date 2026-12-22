@@ -82,6 +82,10 @@ class compute_job {
   virtual void execute_impl(Args... args) = 0;
 
   compute_job_synchronizer& synchronizer_;
+
+ private:
+  // Jobs that don't stage follow-up work use the default no-op.
+  virtual void accept(build_executor&) {}
 };
 
 class cpu_job : public compute_job<> {
@@ -92,17 +96,11 @@ class cpu_job : public compute_job<> {
 // Asynchronous GPU jobs must hand off to a tracked child during accept(), or synchronize
 // before returning from execute_impl().
 class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
-  friend class build_executor;
-
  protected:
   explicit gpu_job(compute_job_synchronizer& synchronizer)
     : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer}
   {
   }
-
- private:
-  // Jobs that don't stage follow-up work use the default no-op.
-  virtual void accept(build_executor&) {}
 };
 
 // The queue must outlive all workers that reference it.

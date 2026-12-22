@@ -101,6 +101,40 @@ INSTANTIATE_TEST_CASE_P(AnnGpipnnWideRange,
                         AnnGpipnnWideRangeTestF_U32,
                         ::testing::ValuesIn(wide_range_inputs));
 
+TEST(AnnGpipnnPartition, BuildsWithFewerRowsThanRound0Fanout)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  const auto stream = raft::resource::get_cuda_stream(res);
+  constexpr int64_t kRows = 6;
+  constexpr int64_t kDim  = 16;
+  const index_params params{.graph_degree   = 1,
+                            .max_candidates = 4,
+                            .leaf_degree    = 2,
+                            .max_leaf_size  = 3,
+                            .min_leaf_size  = 3,
+                            .fanout_level0  = 8,
+                            .fanout_level1  = 8,
+                            .max_rounds     = 2};
+
+  auto data  = raft::make_device_matrix<float, int64_t>(res, kRows, kDim);
+  auto graph = raft::make_device_matrix<uint32_t, int64_t>(res, kRows, params.graph_degree);
+  std::vector<float> h_data(kRows * kDim, 0.0f);
+  for (int64_t i = 0; i < kRows; ++i) {
+    h_data[i * kDim] = static_cast<float>(i);
+  }
+  raft::update_device(data.data_handle(), h_data.data(), h_data.size(), stream);
+  build_graph(res, params, raft::make_const_mdspan(data.view()), graph.view());
+
+  std::vector<uint32_t> h_graph(kRows);
+  raft::update_host(h_graph.data(), graph.data_handle(), h_graph.size(), stream);
+  raft::resource::sync_stream(res);
+  for (uint32_t i = 0; i < h_graph.size(); ++i) {
+    EXPECT_LT(h_graph[i], h_graph.size());
+    EXPECT_NE(h_graph[i], i);
+  }
+}
+
 /**
  * Undersized runs merge with their neighbours but never across a top-level bucket.
  *
