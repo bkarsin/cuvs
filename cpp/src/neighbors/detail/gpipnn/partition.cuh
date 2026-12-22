@@ -79,10 +79,9 @@ struct runs : run_layout {
     : members(0, stream, mr), offsets(0, stream, mr) {}
 };
 
-struct cpu_runs : run_layout {
+struct staged_runs : run_layout {
   std::vector<id_t> h_members;
 };
-
 
 /** Statistics gathered while carving, surfaced for diagnostics and for tests to assert on. */
 struct carve_stats {
@@ -307,7 +306,7 @@ struct round_config {
 };
 
 struct ball_carve_round {
-  std::variant<cpu_runs, runs> leaves;
+  std::variant<staged_runs, runs> leaves;
   std::size_t round{};
   const std::vector<round_config>& round_configs;
   const round_config& default_config;
@@ -571,7 +570,7 @@ inline auto ball_carve(raft::resources const& res,
                        const index_params& params,
                        carve_stats& stats) -> runs
 {
-  auto stream            = raft::resource::get_cuda_stream(res).get();
+  auto stream           = raft::resource::get_cuda_stream(res).get();
   const int64_t n_rows   = dataset.extent(0);
   const int64_t max_leaf = params.max_leaf_size;
   const int64_t target =

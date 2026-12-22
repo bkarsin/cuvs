@@ -83,9 +83,9 @@ class compute_job {
 
   compute_job_synchronizer& synchronizer_;
 
- private:
   // Jobs that don't stage follow-up work use the default no-op.
   virtual void accept(build_executor&) {}
+
 };
 
 class cpu_job : public compute_job<> {

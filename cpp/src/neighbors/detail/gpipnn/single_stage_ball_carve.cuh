@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -36,34 +37,34 @@ namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 using cuvs::neighbors::detail::cuda_event;
 
+class host_ball_accumulator;
+
 class single_stage_ball_carve final : public gpu_job {
   friend class build_executor;
 
  public:
   single_stage_ball_carve(compute_job_synchronizer& synchronizer,
                           ball_carve_round&& carve_round,
-                          ball_carve_round& output_round,
+                          std::shared_ptr<host_ball_accumulator> output_acc,
                           raft::device_vector_view<const id_t, int64_t> leaders,
                           raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
                           raft::device_vector_view<const float, int64_t> norms,
-                          uint64_t seed,
                           gpu_buffer& device_buffer,
                           pinned_pool& pinned_host_pool)
     : gpu_job{synchronizer},
       carve_round_{std::move(carve_round)},
-      output_round_{output_round},
+      output_acc_{std::move(output_acc)},
       leaders_{leaders},
       dataset_{dataset},
       norms_{norms},
-      seed_{seed},
       device_buffer_{device_buffer},
       pinned_host_pool_{pinned_host_pool}
   {
   }
 
- private:
   void accept(build_executor& executor) override;
 
+ private:
   void execute_impl(raft::resources const& compute_res,
                     cuda::stream_ref h2d_copy_stream,
                     cuda::stream_ref d2h_copy_stream) override
@@ -72,21 +73,19 @@ class single_stage_ball_carve final : public gpu_job {
     const auto& config  = carve_round_.get_config();
     const auto& leaves  = std::visit(
       [](const auto& leaves) -> const run_layout& { return leaves; }, carve_round_.leaves);
-    const int64_t n_runs = leaves.count();
+    const int64_t n_runs = leaves.count(); // TODO(sdickman): further specialize to a single leaf
     const int64_t n_rows = leaves.total();
     const auto fanout    = config.fanout;
 
     if (n_runs == 0 || n_rows == 0) {
-      // No CPU job pushed and no GPU work recorded as a result
+      // No GPU work to record; the executor will enqueue an empty finalizer.
       return;
     }
 
     auto& gpu_buffer_slot = device_buffer_.get_slot(h2d_copy_stream);
     auto pool_mr          = gpu_buffer_slot.get();
 
-    // If leaves are on CPU, copy them to the GPU
-    const auto& h_bucket = leaves.h_bucket;
-
+    // If leaves are on CPU, copy them to the GPU.
     rmm::device_uvector<id_t> d_members_copy{0, h2d_copy_stream, pool_mr};  // for use in CPU copy
 
     // TODO(sdickman): optionally cast dataset to fp16 and at the end write back to host
@@ -96,45 +95,29 @@ class single_stage_ball_carve final : public gpu_job {
       members = gpu_leaves->members.data();
       gpu_leaves->members.set_stream(compute_stream);
     } else {
-      const auto& h_members = std::get<cpu_runs>(carve_round_.leaves).h_members;
+      const auto& h_members = std::get<staged_runs>(carve_round_.leaves).h_members;
       d_members_copy.resize(h_members.size(), h2d_copy_stream);
       raft::update_device(d_members_copy.data(), h_members.data(), h_members.size(), h2d_copy_stream);
       members = d_members_copy.data();
     }
 
-    // Reserve slots: one per pass-through run, `n_sub` per run being subdivided. A slot inherits
-    // its run's bucket, which is how the top-level grouping survives a round.
-    std::vector<run_plan> h_plan(static_cast<std::size_t>(n_runs));
-    int64_t total_slots = 0;
-    // `h_bucket` is non-decreasing, so a run's rank within its bucket is a running count that
-    // resets at each boundary.
-    int64_t rank_in_bucket = 0;
-    for (int64_t r = 0; r < n_runs; r++) {
-      const int64_t bucket = h_bucket[r];
-      if (r > 0 && bucket != h_bucket[r - 1]) { rank_in_bucket = 0; }
-      const int64_t size = leaves.size_of(r);
-      run_plan& p        = h_plan[r];
-      p.member_begin     = leaves.h_offsets[r];
-      p.member_count     = size;
-      p.slot_begin       = total_slots;
-      p.seed             = run_sampling_seed(seed_, bucket, rank_in_bucket);
-      rank_in_bucket++;
-      // A run must offer at least `fanout` leaders, so
-      // one too small to do that passes through even if it exceeds the size threshold.
-      const int64_t max_sub = std::min(config.max_leaders, size);
-      if (size <= config.split_above || max_sub < fanout) {
-        p.is_split   = false;
-        p.slot_count = 1;
-        total_slots += 1;
-        continue;
-      }
-      const int64_t n_leaders = leaders_.extent(0);
-      p.is_split              = true;
-      p.slot_count            = n_leaders;
-      total_slots += n_leaders;
-    }
+    // Every query range uses the same leaders and writes into the same slots. If the dataset
+    // passes through, all ranges instead go to the single output slot.
+    const int64_t n_leaders = leaders_.extent(0);
+    const bool should_split = dataset_.extent(0) > config.split_above && n_leaders >= fanout;
+    const int64_t total_slots = should_split ? n_leaders : 1;
     RAFT_EXPECTS(total_slots < static_cast<int64_t>(kInvalidId),
                  "gpipnn: partition produced too many buckets to address with a 32-bit id");
+
+    std::vector<run_plan> h_plan(static_cast<std::size_t>(n_runs));
+    for (int64_t r = 0; r < n_runs; ++r) {
+      h_plan[r] = run_plan{.member_begin = leaves.h_offsets[r],
+                           .member_count = leaves.size_of(r),
+                           .slot_begin   = 0,
+                           .slot_count   = total_slots,
+                           .is_split     = should_split,
+                           .seed         = 0};
+    }
 
     auto pinned_mr = out_pinned_resource_.emplace(pinned_host_pool_.resource()).get();
 
@@ -144,8 +127,7 @@ class single_stage_ball_carve final : public gpu_job {
     rmm::device_uvector<run_plan> d_plan{static_cast<size_t>(n_runs), h2d_copy_stream, pool_mr};
     raft::update_device(d_plan.data(), run_plan_buffer.data(), n_runs, h2d_copy_stream);
 
-    // Chunk each run's queries so no segment's working set overruns the L2 cache budget. All chunks
-    // of a run share its leader range, which lets one dense call serve every run at once.
+    // Chunk the queries so no segment's working set overruns the L2 cache budget.
     const int64_t budget = l2_cache_bytes();
     const int64_t dim    = dataset_.extent(1);
     std::vector<segment> segments;
@@ -163,11 +145,9 @@ class single_stage_ball_carve final : public gpu_job {
     }
 
     auto query_ids = raft::make_device_vector_view<const id_t, int64_t>(members, n_rows);
-    auto cand_ids =
-      raft::make_device_vector_view<const id_t, int64_t>(leaders_.data_handle(), total_slots);
     rmm::device_uvector<segment_dev> d_segs(0, h2d_copy_stream, pool_mr);
     segmented_topk_context ctx{
-      segments, query_ids, cand_ids, dataset_, norms_, d_segs, fanout, pinned_mr, h2d_copy_stream};
+      segments, query_ids, leaders_, dataset_, norms_, d_segs, fanout, pinned_mr, h2d_copy_stream};
 
     // ********** COMPLETE H2D SETUP ********** //
     cuda_event h2d_copy_event;
@@ -279,15 +259,14 @@ class single_stage_ball_carve final : public gpu_job {
   }
 
   ball_carve_round carve_round_;
-  ball_carve_round& output_round_;
+  std::shared_ptr<host_ball_accumulator> output_acc_;  // Transferred to the CPU finalizer.
   raft::device_vector_view<const id_t, int64_t> leaders_;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;
   raft::device_vector_view<const float, int64_t> norms_;
-  uint64_t seed_;
   gpu_buffer& device_buffer_;
   pinned_pool& pinned_host_pool_;
 
-  // Declare the lease before the buffers so it outlives them.
+  // Declare the lease before the buffers so it outlives them. // TODO(sdickman): check if this is still needed
   std::optional<resource_lease> out_pinned_resource_;
   std::optional<rmm::device_uvector<id_t>> out_host_values_;
   std::optional<rmm::device_uvector<int64_t>> out_slot_begin_;
