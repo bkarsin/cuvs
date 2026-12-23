@@ -34,6 +34,25 @@ inline auto default_pinned_memory_resource() -> rmm::device_async_resource_ref
   static rmm::mr::pinned_host_memory_resource resource;
   return resource;
 }
+
+// The streaming round keeps global IDs for tie-breaking and output, but scores against a
+// contiguous query chunk and a separate leader matrix in candidate-slot order.
+struct scoring_row_index {
+  int64_t first_row{0};
+  bool by_position{false};
+
+  __device__ auto operator()(id_t id, int64_t position) const -> int64_t
+  {
+    return by_position ? position : static_cast<int64_t>(id) - first_row;
+  }
+};
+
+struct split_scoring_input {
+  int64_t first_query_row;
+  raft::device_matrix_view<const half, int64_t, raft::row_major> candidates;
+  raft::device_vector_view<const float, int64_t> candidate_norms;
+};
+
 /**
  * Gathers rows named by `ids` into a padded slab of `n_seg * pad` rows. Rows past a segment's
  * true count are zero-filled so the GEMM produces finite garbage that selection masks.
@@ -45,6 +64,7 @@ RAFT_KERNEL gather_padded_kernel(const half* __restrict__ dataset,
                                  const id_t* __restrict__ ids,
                                  const segment_dev* __restrict__ segs,
                                  bool use_query_side,
+                                 scoring_row_index row_index,
                                  int64_t pad,
                                  int64_t dim,
                                  half* __restrict__ slab)
@@ -64,7 +84,8 @@ RAFT_KERNEL gather_padded_kernel(const half* __restrict__ dataset,
     }
     return;
   }
-  const half* src = dataset + static_cast<int64_t>(ids[begin + local]) * dim;
+  const int64_t position = begin + local;
+  const half* src        = dataset + row_index(ids[position], position) * dim;
   for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
     dst[i] = src[i];
   }
@@ -83,6 +104,7 @@ RAFT_KERNEL gather_padded_vec_kernel(const uint4* __restrict__ dataset,
                                      const id_t* __restrict__ ids,
                                      const segment_dev* __restrict__ segs,
                                      bool use_query_side,
+                                     scoring_row_index row_index,
                                      int64_t pad,
                                      int64_t vecs_per_row,
                                      int64_t n_slab_rows,
@@ -106,7 +128,8 @@ RAFT_KERNEL gather_padded_vec_kernel(const uint4* __restrict__ dataset,
       *dst = uint4{0u, 0u, 0u, 0u};
       continue;
     }
-    *dst = dataset[static_cast<int64_t>(ids[begin + local]) * vecs_per_row + v];
+    const int64_t position = begin + local;
+    *dst                   = dataset[row_index(ids[position], position) * vecs_per_row + v];
   }
 }
 
@@ -115,6 +138,7 @@ inline void launch_gather_padded(const half* dataset,
                                  const id_t* ids,
                                  const segment_dev* segs,
                                  bool use_query_side,
+                                 scoring_row_index row_index,
                                  int64_t pad,
                                  int64_t dim,
                                  int64_t n_slab_rows,
@@ -139,6 +163,7 @@ inline void launch_gather_padded(const half* dataset,
       ids,
       segs,
       use_query_side,
+      row_index,
       pad,
       vecs_per_row,
       n_slab_rows,
@@ -146,7 +171,7 @@ inline void launch_gather_padded(const half* dataset,
   } else {
     const int threads = static_cast<int>(std::min<int64_t>(dim, 256));
     gather_padded_kernel<<<n_slab_rows, threads, 0, stream>>>(
-      dataset, ids, segs, use_query_side, pad, dim, slab);
+      dataset, ids, segs, use_query_side, row_index, pad, dim, slab);
   }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
@@ -164,7 +189,10 @@ inline void launch_gather_padded(const half* dataset,
  */
 template <int K>
 RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
-                              const float* __restrict__ norms,
+                              const float* query_norms,
+                              const float* cand_norms,
+                              scoring_row_index query_index,
+                              scoring_row_index cand_index,
                               const id_t* __restrict__ query_ids,
                               const id_t* __restrict__ cand_ids,
                               const segment_dev* __restrict__ segs,
@@ -191,8 +219,9 @@ RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
   // A padded row has no output slot; the emit indexes by `s.query_begin + local_q`.
   if (local_q >= s.query_count) { return; }
 
-  const id_t q_id      = query_ids[s.query_begin + local_q];
-  const float q_norm   = norms[q_id];
+  const int64_t q_pos  = s.query_begin + local_q;
+  const id_t q_id      = query_ids[q_pos];
+  const float q_norm   = query_norms[query_index(q_id, q_pos)];
   const float* dot_row = dots + row * cand_pad;
   const int64_t n_cand = s.cand_count;
 
@@ -206,9 +235,11 @@ RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
 
   // Columns past the segment's candidate count are batch padding and are not visited.
   for (int64_t c = lane; c < n_cand; c += warpSize) {
-    const id_t c_id   = cand_ids[s.cand_begin + c];
+    const int64_t c_pos = s.cand_begin + c;
+    const id_t c_id     = cand_ids[c_pos];
     const bool masked = exclude_self && c_id == q_id;
-    const float score = masked ? kMaskedScore : q_norm + norms[c_id] - 2.0f * dot_row[c];
+    const float score =
+      masked ? kMaskedScore : q_norm + cand_norms[cand_index(c_id, c_pos)] - 2.0f * dot_row[c];
     fused_insert_sorted<K>(best,
                            (static_cast<uint64_t>(order_preserving_u32(score)) << 32) |
                              static_cast<uint64_t>(static_cast<uint32_t>(c) ^ salt));
@@ -516,24 +547,29 @@ struct segmented_topk_context {
   raft::device_vector_view<const id_t, int64_t> cand_ids;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
   raft::device_vector_view<const float, int64_t> norms;
+  std::optional<split_scoring_input> split_scoring;
 
   bool self_join;
   const int64_t k;
 
-  explicit segmented_topk_context(const std::vector<segment>& segments,
-                                  raft::device_vector_view<const id_t, int64_t> query_ids,
-                                  raft::device_vector_view<const id_t, int64_t> cand_ids,
-                                  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-                                  raft::device_vector_view<const float, int64_t> norms,
-                                  rmm::device_uvector<segment_dev>& d_segs,
-                                  const int64_t k,
-                                  rmm::device_async_resource_ref pinned_mr,
-                                  cuda::stream_ref h2d_stream)
+  explicit segmented_topk_context(
+    const std::vector<segment>& segments,
+    raft::device_vector_view<const id_t, int64_t> query_ids,
+    raft::device_vector_view<const id_t, int64_t> cand_ids,
+    raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+    raft::device_vector_view<const float, int64_t> norms,
+    rmm::device_uvector<segment_dev>& d_segs,
+    const int64_t k,
+    rmm::device_async_resource_ref pinned_mr,
+    cuda::stream_ref h2d_stream,
+    std::optional<split_scoring_input> split_scoring    = std::nullopt,
+    std::optional<cuda::stream_ref> pinned_alloc_stream = std::nullopt)
     : d_segs(d_segs),
       query_ids(query_ids),
       cand_ids(cand_ids),
       dataset(dataset),
       norms(norms),
+      split_scoring(split_scoring),
       k(k)
   {
     RAFT_EXPECTS(cand_ids.extent(0) < static_cast<int64_t>(kInvalidId),
@@ -550,7 +586,7 @@ struct segmented_topk_context {
 
     // Both paths need the two id arrays to be one array, which is what `leaf_pick_range` passes.
     // Detected here rather than asserted by the caller, so the equality stays a checked fact.
-    const bool same_ids = query_ids.data_handle() == cand_ids.data_handle();
+    const bool same_ids = !split_scoring && query_ids.data_handle() == cand_ids.data_handle();
 
     // The batched path additionally needs *every* segment to score one range against itself, since
     // it gathers a single slab and hands it to the GEMM as both operands. The fused path does not:
@@ -575,9 +611,15 @@ struct segmented_topk_context {
       for (size_t i = 0; i < batched.order.size(); ++i) {
         h_segs[i] = to_device(segments[batched.order[i]]);
       }
-      rmm::device_uvector<segment_dev> h_segs_buffer{
-        h_segs.size(), h2d_stream, pinned_mr};
-      raft::copy(h_segs_buffer.data(), h_segs.data(), h_segs.size(), h2d_stream);
+      const auto alloc_stream = pinned_alloc_stream.value_or(h2d_stream);
+      rmm::device_uvector<segment_dev> h_segs_buffer{h_segs.size(), alloc_stream, pinned_mr};
+      if (pinned_alloc_stream) {
+        RAFT_CUDA_TRY(cudaStreamSynchronize(alloc_stream.get()));
+        std::copy(h_segs.begin(), h_segs.end(), h_segs_buffer.data());
+        h_segs_buffer.set_stream(h2d_stream);
+      } else {
+        raft::copy(h_segs_buffer.data(), h_segs.data(), h_segs.size(), h2d_stream);
+      }
       d_segs.resize(h_segs.size(), h2d_stream);
       raft::update_device(d_segs.data(), h_segs_buffer.data(), h_segs.size(), h2d_stream);
     }
@@ -622,6 +664,12 @@ inline void segmented_topk(
   if (segments.empty()) { return; }
   const int64_t dim = ctx.dataset.extent(1);
   auto stream       = raft::resource::get_cuda_stream(res).get();
+  const auto* cand_data =
+    ctx.split_scoring ? ctx.split_scoring->candidates.data_handle() : ctx.dataset.data_handle();
+  const auto* cand_norms =
+    ctx.split_scoring ? ctx.split_scoring->candidate_norms.data_handle() : ctx.norms.data_handle();
+  const scoring_row_index query_index{ctx.split_scoring ? ctx.split_scoring->first_query_row : 0};
+  const scoring_row_index cand_index{0, ctx.split_scoring.has_value()};
 
   // TODO(sdickman): make sure all memory here is pinned as well for async copying
   if (!ctx.fused.fused.empty()) {
@@ -659,6 +707,7 @@ inline void segmented_topk(
                          ctx.query_ids.data_handle(),
                          b_seg,
                          true,
+                         query_index,
                          query_pad,
                          dim,
                          rows,
@@ -668,10 +717,11 @@ inline void segmented_topk(
     // would write the bytes the first just wrote.
     const half* cand_operand = query_slab.data();
     if (!ctx.self_join) {
-      launch_gather_padded(ctx.dataset.data_handle(),
+      launch_gather_padded(cand_data,
                            ctx.cand_ids.data_handle(),
                            b_seg,
                            false,
+                           cand_index,
                            cand_pad,
                            dim,
                            nb * cand_pad,
@@ -722,6 +772,9 @@ inline void segmented_topk(
                           fused_topk_kernel<decltype(tag)::value>,
                           dots.data(),
                           ctx.norms.data_handle(),
+                          cand_norms,
+                          query_index,
+                          cand_index,
                           ctx.query_ids.data_handle(),
                           ctx.cand_ids.data_handle(),
                           b_seg,

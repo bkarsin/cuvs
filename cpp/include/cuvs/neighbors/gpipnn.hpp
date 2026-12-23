@@ -11,6 +11,7 @@
 #include <cuvs/neighbors/common.hpp>
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
@@ -230,6 +231,42 @@ void build_graph(raft::resources const& res,
 void build_graph(raft::resources const& res,
                  const index_params& params,
                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build a GPiPNN graph from a row-major host dataset.
+ *
+ * The first carve round stages host rows in chunks and temporarily caches one fp16 vector
+ * and one float norm per row and sampled leader in pinned host memory. For unnormalized half
+ * input, only the norms are cached. The remaining rounds and graph construction still require
+ * the full fp16 scoring dataset to fit on the device.
+ *
+ * @param[in] res raft resources
+ * @param[in] params build parameters
+ * @param[in] dataset row-major host matrix [n_rows, dim]; `dim` must be even
+ * @param[out] graph row-major device matrix [n_rows, params.graph_degree]
+ */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/** @brief Build a GPiPNN graph from a row-major half host dataset. */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/** @brief Build a GPiPNN graph from a row-major int8 host dataset. */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset,
+                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/** @brief Build a GPiPNN graph from a row-major uint8 host dataset. */
+void build_graph(raft::resources const& res,
+                 const index_params& params,
+                 raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
                  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
 
 /**

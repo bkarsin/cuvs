@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <utility>
 #include <vector>
@@ -275,6 +276,7 @@ class pinned_pool {
   explicit pinned_pool(std::ptrdiff_t max_resources_in_flight)
   try
     : mr_{pool_.value},
+      allocation_stream_{rmm::cuda_stream::flags::non_blocking},
       reclaim_stream_{rmm::cuda_stream::flags::non_blocking},
       notifier_{std::make_shared<std::counting_semaphore<>>(
         validate_max_resources_in_flight(max_resources_in_flight))} {
@@ -320,6 +322,13 @@ class pinned_pool {
     return resource_lease{mr_, notifier_, cuda::stream_ref{reclaim_stream_.value()}};
   }
 
+  // CPU writers wait for their pinned allocations on this stream, which never carries
+  // H2D copies or waits on GPU compute.
+  [[nodiscard]] auto allocation_stream() const noexcept -> cuda::stream_ref
+  {
+    return cuda::stream_ref{allocation_stream_.value()};
+  }
+
  private:
   static auto validate_max_resources_in_flight(std::ptrdiff_t max_resources_in_flight)
     -> std::ptrdiff_t
@@ -332,6 +341,7 @@ class pinned_pool {
 
   pool_handle pool_;
   rmm::mr::cuda_async_view_memory_resource mr_;
+  rmm::cuda_stream allocation_stream_;
   rmm::cuda_stream reclaim_stream_;
   std::shared_ptr<std::counting_semaphore<>> notifier_;
 };
@@ -367,12 +377,19 @@ class gpu_buffer {
     auto operator=(const gpu_buffer_slot&) -> gpu_buffer_slot& = delete;
 
     gpu_buffer_slot(gpu_buffer_slot&& other) noexcept
-      : pool_{std::move(other.pool_)}, event_{std::move(other.event_)}
+      : pool_{std::move(other.pool_)},
+        upload_pool_{std::move(other.upload_pool_)},
+        event_{std::move(other.event_)}
     {
     }
     auto operator=(gpu_buffer_slot&&) -> gpu_buffer_slot& = delete;
 
     [[nodiscard]] auto get() noexcept -> rmm::device_async_resource_ref { return pool_; }
+
+    [[nodiscard]] auto get_upload_resource() noexcept -> rmm::device_async_resource_ref
+    {
+      return *upload_pool_;
+    }
 
     void event_record(cuda::stream_ref stream)
     {
@@ -382,11 +399,19 @@ class gpu_buffer {
    private:
     friend class gpu_buffer;
 
-    explicit gpu_buffer_slot(raft::resources const& res)
+    gpu_buffer_slot(raft::resources const& res, std::size_t upload_bytes)
       : pool_{cuda::mr::any_resource<cuda::mr::device_accessible>{
                 raft::resource::get_workspace_resource_ref(res)},
               kInitialPoolSize}
     {
+      if (upload_bytes != 0) {
+        // This pool reserves one chunk up front and only uses the upload stream. Otherwise the
+        // allocator can make an upload wait on a free from an unrelated compute submission.
+        upload_pool_.emplace(
+          cuda::mr::any_resource<cuda::mr::device_accessible>{
+            raft::resource::get_workspace_resource_ref(res)},
+          upload_bytes);
+      }
       auto stream = raft::resource::get_cuda_stream(res);
       RAFT_CUDA_TRY(cudaEventRecord(event_.value(), stream.get()));
     }
@@ -394,18 +419,19 @@ class gpu_buffer {
     static constexpr std::size_t kInitialPoolSize = std::size_t{128} << 20;
 
     rmm::mr::pool_memory_resource pool_;
+    std::optional<rmm::mr::pool_memory_resource> upload_pool_;
     cuda_event event_;
   };
 
   gpu_buffer(const gpu_buffer&)                    = delete;
   auto operator=(const gpu_buffer&) -> gpu_buffer& = delete;
 
-  gpu_buffer(std::ptrdiff_t num_slots, raft::resources const& res)
+  gpu_buffer(std::ptrdiff_t num_slots, raft::resources const& res, std::size_t upload_bytes = 0)
   {
     const auto slot_count = validate_num_slots(num_slots);
     slots_.reserve(slot_count);
     for (std::size_t i = 0; i < slot_count; ++i) {
-      slots_.push_back(gpu_buffer_slot{res});
+      slots_.push_back(gpu_buffer_slot{res, upload_bytes});
     }
   }
 
@@ -418,9 +444,16 @@ class gpu_buffer {
 
   [[nodiscard]] auto get_slot(cuda::stream_ref stream) -> gpu_buffer_slot&
   {
-    auto& slot = slots_[next_slot_];
-    RAFT_CUDA_TRY(cudaStreamWaitEvent(stream.get(), slot.event_.value(), cudaEventWaitDefault));
+    auto& slot = get_slot(stream, next_slot_);
     next_slot_ = (next_slot_ + 1) % slots_.size();
+    return slot;
+  }
+
+  // The host pipeline assigns a ready chunk a slot after its previous carve and writeback finish.
+  [[nodiscard]] auto get_slot(cuda::stream_ref stream, std::size_t lane) -> gpu_buffer_slot&
+  {
+    auto& slot = slots_.at(lane);
+    RAFT_CUDA_TRY(cudaStreamWaitEvent(stream.get(), slot.event_.value(), cudaEventWaitDefault));
     return slot;
   }
 

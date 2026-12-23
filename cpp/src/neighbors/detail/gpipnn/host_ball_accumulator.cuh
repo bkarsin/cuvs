@@ -45,7 +45,7 @@ class host_ball_accumulator {
   }
 
   // Read only after all chunk writers have released their references.
-  [[nodiscard]] const auto& member_chunks() const noexcept { return member_chunks_; }
+  [[nodiscard]] auto member_chunks() const noexcept -> const auto& { return member_chunks_; }
 
  private:
   struct member_buffer {

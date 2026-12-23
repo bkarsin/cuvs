@@ -17,16 +17,17 @@ BIN="${GPIPNN_BUILD_DIR}/gpipnn_standalone"
 
 usage() {
   cat <<EOF
-usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
+usage: $0 --dataset <dataset.fbin|dataset_dir> [--input host|device] [--degree N] [--runs N]
           [--k N] [--itopk N] [--min-recall R]
           [--num-workers N] [--num-pinned-buffer-slots N]
           [--num-gpu-buffer-slots N]
           [--nsys] [--nsys-output PREFIX] [--gpu-metrics-frequency HZ]
 
-  --num-workers N              CPU worker threads (default: 3)
+  --input host|device         GPiPNN input location (default: device)
+  --num-workers N             CPU worker threads (default: 3)
   --num-pinned-buffer-slots N  concurrent pinned-host resource leases (default: 5)
   --num-gpu-buffer-slots N     round-robin device event slots (default: 3)
-  --nsys                     profile with CUDA/NVTX tracing, GPU metrics, and GPU memory usage
+  --nsys                     profile the build iterations only (CUDA/NVTX, GPU metrics and memory)
   --nsys-output PREFIX       report prefix (default: ./gpipnn_standalone_nsys)
   --gpu-metrics-frequency HZ GPU metric sampling rate (default: 10000)
 EOF
@@ -72,6 +73,9 @@ if (( USE_NSYS == 1 )); then
   # delaying GPU submissions and introducing artificial gaps in the pipeline.
   exec nsys profile \
     --trace=cuda,nvtx \
+    --capture-range=nvtx \
+    --nvtx-capture='GPiPNN builds' \
+    --capture-range-end=stop \
     --cuda-memory-usage=true \
     --sample=none \
     --cpuctxsw=none \

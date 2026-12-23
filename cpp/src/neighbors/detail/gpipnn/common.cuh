@@ -254,9 +254,10 @@ struct half_cast_op {
 
   __device__ auto operator()(T x) const -> half
   {
-    const float v = static_cast<float>(x) * scale;
+    const float input = static_cast<float>(x);
+    const float v     = input * scale;
     const half h  = __float2half(v);
-    if (overflowed != nullptr && isfinite(v) && !isfinite(__half2float(h))) {
+    if (overflowed != nullptr && isfinite(input) && !isfinite(__half2float(h))) {
       atomicOr(overflowed, 1);
     }
     return h;

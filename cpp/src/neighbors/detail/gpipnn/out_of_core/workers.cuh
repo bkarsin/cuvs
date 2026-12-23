@@ -16,8 +16,8 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 // Defined in executor.cuh, where build_executor is complete.
-inline void dispatch_worker_job(build_executor& executor, cpu_job& job);
-inline void dispatch_worker_job(build_executor& executor, gpu_job& job);
+inline void dispatch_worker_job(build_executor& executor, std::unique_ptr<cpu_job> job);
+inline void dispatch_worker_job(build_executor& executor, std::unique_ptr<gpu_job> job);
 
 template <typename Job>
 class worker {
@@ -28,7 +28,7 @@ class worker {
   {
     try {
       while (auto job = fetch_job()) {
-        dispatch_worker_job(executor, *job);
+        dispatch_worker_job(executor, std::move(job));
       }
       log_message(to_string(), ": Exiting after queue close");
     } catch (const std::exception& error) {

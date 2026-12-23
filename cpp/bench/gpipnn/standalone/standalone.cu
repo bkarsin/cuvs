@@ -8,6 +8,7 @@
 #include <cuvs/neighbors/gpipnn.hpp>
 
 #include <raft/core/device_mdarray.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,6 +40,7 @@ struct matrix {
 
 struct options {
   std::string dataset;
+  bool host_input                  = false;
   uint32_t degree                  = 64;
   uint32_t runs                    = 1;
   uint32_t k                       = 10;
@@ -51,7 +54,7 @@ struct options {
 auto usage(std::ostream& output, const char* program) -> void
 {
   output << "usage: " << program
-         << " --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]\n"
+         << " --dataset <dataset.fbin|dataset_dir> [--input host|device] [--degree N] [--runs N]\n"
             "       [--k N] [--itopk N] [--min-recall R]\n"
             "       [--num-workers N] [--num-pinned-buffer-slots N]\n"
             "       [--num-gpu-buffer-slots N]\n";
@@ -72,6 +75,12 @@ auto parse_options(int argc, char** argv) -> options
     };
     if (argument == "--dataset") {
       result.dataset = value();
+    } else if (argument == "--input") {
+      const auto input = value();
+      if (input != "host" && input != "device") {
+        throw std::runtime_error("--input must be host or device");
+      }
+      result.host_input = input == "host";
     } else if (argument == "--degree") {
       result.degree = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--runs") {
@@ -126,13 +135,14 @@ auto resolve_dataset(const std::string& argument) -> std::filesystem::path
 }
 
 auto resolve_companion(const std::filesystem::path& directory,
-                       std::initializer_list<const char*> names) -> std::filesystem::path
+                       std::initializer_list<const char*> names)
+  -> std::optional<std::filesystem::path>
 {
   for (const char* name : names) {
     const auto candidate = directory / name;
     if (std::filesystem::is_regular_file(candidate)) { return candidate; }
   }
-  throw std::runtime_error("required validation file is missing under " + directory.string());
+  return std::nullopt;
 }
 
 template <typename T>
@@ -213,22 +223,29 @@ auto main(int argc, char** argv) -> int
     const auto dataset_path = resolve_dataset(cli.dataset);
     const auto directory    = dataset_path.parent_path();
     const auto query_path   = resolve_companion(
-      directory, {"query.fbin", "gist_query.fbin", "query.fvecs", "gist_query.fvecs"});
+      directory,
+      {"query.fbin", "queries.fbin", "gist_query.fbin", "query.fvecs", "gist_query.fvecs"});
     const auto truth_path = resolve_companion(directory,
                                               {"groundtruth.neighbors.ibin",
                                                "gist_groundtruth.ibin",
                                                "groundtruth.ivecs",
                                                "gist_groundtruth.ivecs"});
     auto host             = read_matrix<float>(dataset_path);
-    auto queries          = read_matrix<float>(query_path);
-    const auto truth      = read_matrix<int32_t>(truth_path);
+    std::optional<matrix<float>> queries;
+    std::optional<matrix<int32_t>> truth;
     const uint32_t degree = cli.degree;
     if (host.cols % 2 != 0) { throw std::runtime_error("GPiPNN requires an even dimension"); }
-    if (queries.cols != host.cols) { throw std::runtime_error("base/query dimension mismatch"); }
-    if (truth.rows != queries.rows) {
-      throw std::runtime_error("ground-truth/query row-count mismatch");
+    if (query_path && truth_path) {
+      queries.emplace(read_matrix<float>(*query_path));
+      truth.emplace(read_matrix<int32_t>(*truth_path));
+      if (queries->cols != host.cols) { throw std::runtime_error("base/query dimension mismatch"); }
+      if (truth->rows != queries->rows) {
+        throw std::runtime_error("ground-truth/query row-count mismatch");
+      }
+      if (truth->cols < cli.k) {
+        throw std::runtime_error("ground truth has fewer than --k columns");
+      }
     }
-    if (truth.cols < cli.k) { throw std::runtime_error("ground truth has fewer than --k columns"); }
     if (degree == 0 || degree > gpipnn::kMaxCandidates ||
         degree >= static_cast<uint64_t>(host.rows)) {
       throw std::runtime_error("graph_degree must be positive, below the row count, and <= 1024");
@@ -237,29 +254,35 @@ auto main(int argc, char** argv) -> int
 
     std::cout << "dataset: " << dataset_path << '\n'
               << "shape:   " << host.rows << " x " << host.cols << '\n'
+              << "input:   " << (cli.host_input ? "host" : "device") << '\n'
               << "degree:  " << degree << '\n'
               << "runs:    " << cli.runs << '\n'
               << "pipeline: workers=" << cli.num_workers
               << ", pinned leases=" << cli.num_pinned_buffer_slots
-              << ", device event slots=" << cli.num_gpu_buffer_slots << '\n'
-              << "validation: recall@" << cli.k << " >= " << cli.min_recall << " at itopk "
-              << cli.itopk << '\n';
+              << ", device event slots=" << cli.num_gpu_buffer_slots << '\n';
+    if (truth) {
+      std::cout << "validation: recall@" << cli.k << " >= " << cli.min_recall << " at itopk "
+                << cli.itopk << '\n';
+    }
 
     raft::resources resources;
     raft::resource::set_workspace_to_pool_resource(resources);
     const auto stream = raft::resource::get_cuda_stream(resources).get();
-    auto dataset      = raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols);
+    std::optional<raft::device_matrix<float, int64_t>> dataset;
     auto graph        = raft::make_device_matrix<uint32_t, int64_t>(resources, host.rows, degree);
 
-    cuda_check(cudaMemcpyAsync(dataset.data_handle(),
-                               host.data.data(),
-                               host.data.size() * sizeof(float),
-                               cudaMemcpyHostToDevice,
-                               stream),
-               "upload dataset");
-    raft::resource::sync_stream(resources);
-    host.data.clear();
-    host.data.shrink_to_fit();
+    const auto upload_dataset = [&] {
+      dataset.emplace(raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols));
+      cuda_check(cudaMemcpyAsync(dataset->data_handle(),
+                                 host.data.data(),
+                                 host.data.size() * sizeof(float),
+                                 cudaMemcpyHostToDevice,
+                                 stream),
+                 "upload dataset");
+      raft::resource::sync_stream(resources);
+      std::vector<float>{}.swap(host.data);
+    };
+    if (!cli.host_input) { upload_dataset(); }
 
     gpipnn::index_params params;
     params.graph_degree            = degree;
@@ -269,23 +292,36 @@ auto main(int argc, char** argv) -> int
     params.num_gpu_buffer_slots    = cli.num_gpu_buffer_slots;
 
     double total_seconds = 0.0;
-    for (uint32_t run = 1; run <= cli.runs; ++run) {
-      const std::string range_name = "GPiPNN build iteration " + std::to_string(run);
-      nvtx3::scoped_range iteration_range{range_name};
-      const auto start = std::chrono::steady_clock::now();
-      gpipnn::build_graph(resources, params, dataset.view(), graph.view());
-      raft::resource::sync_stream(resources);
-      const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-      total_seconds += seconds;
-      std::cout << "run " << run << ":   " << seconds << " s\n";
+    {
+      // run.sh uses this registered range to exclude file reads, setup, and recall validation.
+      static const nvtx3::registered_string capture_name{"GPiPNN builds"};
+      nvtx3::scoped_range capture{capture_name};
+      for (uint32_t run = 1; run <= cli.runs; ++run) {
+        const std::string range_name = "GPiPNN build iteration " + std::to_string(run);
+        nvtx3::scoped_range iteration_range{range_name};
+        const auto start = std::chrono::steady_clock::now();
+        if (cli.host_input) {
+          const auto view = raft::make_host_matrix_view<const float, int64_t>(
+            host.data.data(), host.rows, host.cols);
+          gpipnn::build_graph(resources, params, view, graph.view());
+        } else {
+          gpipnn::build_graph(
+            resources, params, raft::make_const_mdspan(dataset->view()), graph.view());
+        }
+        raft::resource::sync_stream(resources);
+        const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        total_seconds += seconds;
+        std::cout << "run " << run << ":   " << seconds << " s\n";
+      }
     }
 
-    double recall = 0.0;
-    {
+    std::optional<double> recall;
+    if (truth) {
       nvtx3::scoped_range validation_range{"GPiPNN recall validation"};
+      if (!dataset) { upload_dataset(); }
       auto padded = cuvs::neighbors::make_device_padded_dataset_view(
-        resources, raft::make_const_mdspan(dataset.view()));
+        resources, raft::make_const_mdspan(dataset->view()));
       auto index = cuvs::neighbors::cagra::device_padded_index<float, uint32_t>(
         resources,
         cuvs::distance::DistanceType::L2Expanded,
@@ -293,15 +329,15 @@ auto main(int argc, char** argv) -> int
         raft::make_const_mdspan(graph.view()));
 
       auto device_queries =
-        raft::make_device_matrix<float, int64_t>(resources, queries.rows, queries.cols);
+        raft::make_device_matrix<float, int64_t>(resources, queries->rows, queries->cols);
       cuda_check(cudaMemcpyAsync(device_queries.data_handle(),
-                                 queries.data.data(),
-                                 queries.data.size() * sizeof(float),
+                                 queries->data.data(),
+                                 queries->data.size() * sizeof(float),
                                  cudaMemcpyHostToDevice,
                                  stream),
                  "upload queries");
-      auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(resources, queries.rows, cli.k);
-      auto distances = raft::make_device_matrix<float, int64_t>(resources, queries.rows, cli.k);
+      auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(resources, queries->rows, cli.k);
+      auto distances = raft::make_device_matrix<float, int64_t>(resources, queries->rows, cli.k);
 
       cuvs::neighbors::cagra::search_params search_params;
       search_params.itopk_size = cli.itopk;
@@ -312,7 +348,7 @@ auto main(int argc, char** argv) -> int
                                      neighbors.view(),
                                      distances.view());
 
-      std::vector<uint32_t> found(static_cast<size_t>(queries.rows) * cli.k);
+      std::vector<uint32_t> found(static_cast<size_t>(queries->rows) * cli.k);
       cuda_check(cudaMemcpyAsync(found.data(),
                                  neighbors.data_handle(),
                                  found.size() * sizeof(uint32_t),
@@ -320,7 +356,7 @@ auto main(int argc, char** argv) -> int
                                  stream),
                  "download search results");
       raft::resource::sync_stream(resources);
-      recall = compute_recall(found, truth, cli.k);
+      recall = compute_recall(found, *truth, cli.k);
     }
 
     std::vector<uint32_t> first_row(degree);
@@ -330,16 +366,21 @@ auto main(int argc, char** argv) -> int
                           cudaMemcpyDeviceToHost),
                "download first graph row");
 
-    std::cout << "mean:    " << total_seconds / cli.runs << " s\n"
-              << "recall@" << cli.k << ": " << recall << " (threshold " << cli.min_recall << ")\n"
-              << "validation: " << (recall >= cli.min_recall ? "PASSED" : "FAILED")
-              << "\nfirst row:";
+    std::cout << "mean:    " << total_seconds / cli.runs << " s\n";
+    if (recall) {
+      std::cout << "recall@" << cli.k << ": " << *recall << " (threshold " << cli.min_recall
+                << ")\n"
+                << "validation: " << (*recall >= cli.min_recall ? "PASSED" : "FAILED") << '\n';
+    } else {
+      std::cout << "validation: SKIPPED (no compatible query and ground-truth pair)\n";
+    }
+    std::cout << "first row:";
     for (size_t i = 0; i < std::min<size_t>(first_row.size(), 10); ++i) {
       std::cout << ' ' << first_row[i];
     }
     if (first_row.size() > 10) { std::cout << " ..."; }
     std::cout << '\n';
-    if (recall < cli.min_recall) { return 1; }
+    if (recall && *recall < cli.min_recall) { return 1; }
   } catch (const std::exception& error) {
     std::cerr << "error: " << error.what() << '\n';
     return 1;

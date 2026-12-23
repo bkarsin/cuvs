@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <numeric>
+#include <optional>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -307,10 +308,12 @@ struct round_config {
 };
 
 struct ball_carve_round {
-  std::variant<staged_runs, runs> leaves;
+  using leaves_type = std::variant<staged_runs, runs>;
+
   std::size_t round{};
   const std::vector<round_config>& round_configs;
   const round_config& default_config;
+  std::optional<leaves_type> leaves{};
 
   [[nodiscard]] auto get_config() const noexcept -> const round_config&
   {

@@ -382,6 +382,136 @@ TEST(AnnGpipnnMaxAbs, HintMatchesMeasurementAndRejectsUnderestimate)
   rejects(std::numeric_limits<float>::quiet_NaN());
 }
 
+template <typename DataT>
+void expect_host_device_build_match(const std::vector<DataT>& source,
+                                    int64_t rows,
+                                    int64_t dim,
+                                    const index_params& params)
+{
+  raft::resources res;
+  const auto stream = raft::resource::get_cuda_stream(res);
+  auto data         = raft::make_device_matrix<DataT, int64_t>(res, rows, dim);
+  raft::update_device(data.data_handle(), source.data(), source.size(), stream);
+  auto graph = raft::make_device_matrix<uint32_t, int64_t>(res, rows, params.graph_degree);
+  auto build = [&](auto view) {
+    build_graph(res, params, view, graph.view());
+    std::vector<uint32_t> result(rows * params.graph_degree);
+    raft::update_host(result.data(), graph.data_handle(), result.size(), stream);
+    raft::resource::sync_stream(res);
+    return result;
+  };
+
+  const auto device = build(raft::make_const_mdspan(data.view()));
+  const auto host =
+    build(raft::make_host_matrix_view<const DataT, int64_t>(source.data(), rows, dim));
+  EXPECT_EQ(host, device);
+  for (std::size_t i = 0; i < host.size(); ++i) {
+    ASSERT_LT(host[i], rows);
+    ASSERT_NE(host[i], i / params.graph_degree);
+  }
+}
+
+TEST(AnnGpipnnHostInput, FloatChunksMatchDeviceWithOneBufferSlot)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  constexpr int64_t rows = 1027;  // Ten ranges, including a larger first range.
+  constexpr int64_t dim  = 32;
+  std::vector<float> source(rows * dim);
+  std::mt19937 rng(42);
+  std::normal_distribution<float> gaussian(0.0f, 1.0e5f);
+  for (auto& v : source) {
+    v = gaussian(rng);
+  }
+  const index_params params{.graph_degree            = 16,
+                            .max_candidates          = 32,
+                            .max_leaf_size           = 128,
+                            .min_leaf_size           = 32,
+                            .num_workers             = 1,
+                            .num_pinned_buffer_slots = 1,
+                            .num_gpu_buffer_slots    = 1};
+  expect_host_device_build_match(source, rows, dim, params);
+}
+
+TEST(AnnGpipnnHostInput, SingleLeafNeedsNoTopKCarve)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  constexpr int64_t rows = 9;
+  constexpr int64_t dim  = 16;
+  std::vector<float> source(rows * dim);
+  std::mt19937 rng(76);
+  std::normal_distribution<float> gaussian;
+  for (auto& v : source) {
+    v = gaussian(rng);
+  }
+  const index_params params{.graph_degree = 4, .max_candidates = 8};
+  expect_host_device_build_match(source, rows, dim, params);
+}
+
+TEST(AnnGpipnnHostInput, HalfInputCachesNormsAndCosineNormalizes)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  constexpr int64_t rows = 1031;
+  constexpr int64_t dim  = 18;  // Exercise the scalar gather with packed leaders.
+  std::vector<half> source(rows * dim);
+  std::mt19937 rng(12);
+  std::normal_distribution<float> gaussian(0.0f, 1.0f);
+  for (auto& v : source) {
+    v = __float2half(gaussian(rng));
+  }
+  index_params params{
+    .graph_degree = 16, .max_candidates = 32, .max_leaf_size = 128, .min_leaf_size = 32};
+  expect_host_device_build_match(source, rows, dim, params);
+  params.metric = cuvs::distance::DistanceType::CosineExpanded;
+  expect_host_device_build_match(source, rows, dim, params);
+}
+
+TEST(AnnGpipnnHostInput, ByteInputsWriteBackWideEnoughForHalf)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  constexpr int64_t rows = 1037;
+  constexpr int64_t dim  = 32;
+  std::vector<int8_t> signed_source(rows * dim);
+  std::vector<uint8_t> unsigned_source(rows * dim);
+  std::mt19937 rng(18);
+  std::uniform_int_distribution<int> bytes(0, 255);
+  for (std::size_t i = 0; i < signed_source.size(); ++i) {
+    const auto value   = bytes(rng);
+    signed_source[i]   = static_cast<int8_t>(value - 128);
+    unsigned_source[i] = static_cast<uint8_t>(value);
+  }
+  const index_params params{
+    .graph_degree = 16, .max_candidates = 32, .max_leaf_size = 128, .min_leaf_size = 32};
+  expect_host_device_build_match(signed_source, rows, dim, params);
+  expect_host_device_build_match(unsigned_source, rows, dim, params);
+}
+
+TEST(AnnGpipnnHostInput, RejectsRangeOverflowWithPrefetchedChunks)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  constexpr int64_t rows = 1027;
+  constexpr int64_t dim  = 32;
+  index_params params{.graph_degree            = 8,
+                      .max_candidates          = 16,
+                      .max_leaf_size           = 128,
+                      .min_leaf_size           = 32,
+                      .max_leaders             = 8,
+                      .num_workers             = 2,
+                      .num_pinned_buffer_slots = 3,
+                      .num_gpu_buffer_slots    = 1,
+                      .dataset_max_abs         = 1.0f};
+  const auto first_leader = detail::run_sampling_seed(params.seed, 0, 0) % rows;
+  const auto outlier      = (first_leader + 1) % rows;
+  std::vector<float> source(rows * dim, 0.5f);
+  // The leader sample by itself fits in half, so the range writeback must catch the overflow.
+  source[outlier * dim] = 1.0e6f;
+  auto graph      = raft::make_device_matrix<uint32_t, int64_t>(res, rows, params.graph_degree);
+  const auto view = raft::make_host_matrix_view<const float, int64_t>(source.data(), rows, dim);
+  EXPECT_THROW(build_graph(res, params, view, graph.view()), raft::exception);
+  params.dataset_max_abs = 0.0f;
+  EXPECT_NO_THROW(build_graph(res, params, view, graph.view()));
+}
+
 TEST(AnnGpipnnValidation, RejectsOddDimension)
 {
   if (!is_supported()) { GTEST_SKIP(); }

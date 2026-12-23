@@ -14,22 +14,21 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <utility>
+#include <variant>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 class build_executor;
-class gpu_data_stager;
-
-template <typename... Args>
 class compute_job;
+class cpu_job;
+class gpu_job;
 
 // Must outlive all jobs that reference it.
 class compute_job_synchronizer {
-  template <typename... Args>
   friend class compute_job;
 
  public:
@@ -62,7 +61,6 @@ class compute_job_synchronizer {
   std::size_t num_outstanding_jobs_{0};
 };
 
-template <typename... Args>
 class compute_job {
   friend class build_executor;
 
@@ -72,41 +70,56 @@ class compute_job {
   compute_job(compute_job&&)                         = delete;
   auto operator=(compute_job&&) -> compute_job&      = delete;
 
-  virtual ~compute_job() { synchronizer_.record_end(); }
+  virtual ~compute_job();
 
  protected:
-  explicit compute_job(compute_job_synchronizer& synchronizer) : synchronizer_{synchronizer}
-  {
-    synchronizer_.record_start();
-  }
-
-  virtual void execute_impl(Args... args) = 0;
+  explicit compute_job(compute_job_synchronizer& synchronizer);
 
   compute_job_synchronizer& synchronizer_;
+
+  using job_pointer =
+    std::variant<std::monostate, std::unique_ptr<cpu_job>, std::unique_ptr<gpu_job>>;
+  job_pointer next_job;
 
   // Jobs that need executor follow-up work override this hook.
   virtual void accept(build_executor&) {}
 };
 
-class cpu_job : public compute_job<> {
- protected:
-  explicit cpu_job(compute_job_synchronizer& synchronizer) : compute_job<>{synchronizer} {}
-};
-
-// Asynchronous GPU jobs must hand off to a tracked child during accept(), or synchronize
-// before returning from execute_impl().
-class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
-  friend class gpu_data_stager;
+class cpu_job : public compute_job {
+  friend class build_executor;
 
  protected:
-  explicit gpu_job(compute_job_synchronizer& synchronizer)
-    : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer}
-  {
-  }
-
-  // Jobs that consume staged input override this hook.
-  virtual void load_staged_data(gpu_data_stager&) {}
+  using compute_job::compute_job;
+  virtual void execute_impl() = 0;
 };
+
+struct pipeline_streams {
+  cuda::stream_ref upload;
+  cuda::stream_ref h2d;
+  cuda::stream_ref d2h;
+  cuda::stream_ref writeback;
+};
+
+class gpu_job : public compute_job {
+  friend class build_executor;
+
+ protected:
+  using compute_job::compute_job;
+  virtual void execute_impl(raft::resources const&, pipeline_streams) = 0;
+
+  // Device continuations can share stream ordering. A host continuation that reads a CUDA
+  // copy needs an event; the executor enqueues it from a host callback after that event.
+  cudaEvent_t next_job_ready_{nullptr};
+  bool retry_{false};
+};
+
+inline compute_job::compute_job(compute_job_synchronizer& synchronizer)
+  : synchronizer_{synchronizer}
+{
+  synchronizer_.record_start();
+}
+
+inline compute_job::~compute_job() { synchronizer_.record_end(); }
 
 // The queue must outlive all workers that reference it.
 template <typename JobT>
@@ -123,17 +136,21 @@ class work_queue {
     if (work_queue_.empty()) { return nullptr; }
 
     auto job = std::move(work_queue_.front());
-    work_queue_.pop();
+    work_queue_.pop_front();
     return job;
   }
 
-  void push_job(std::unique_ptr<JobT>&& job)
+  void push_job(std::unique_ptr<JobT>&& job, bool front = false)
   {
     RAFT_EXPECTS(job != nullptr, "Cannot push a null job");
     {
       std::scoped_lock lock(work_queue_mtx_);
       RAFT_EXPECTS(!closed_, "Cannot push a job after the work queue is closed");
-      work_queue_.push(std::move(job));
+      if (front) {
+        work_queue_.push_front(std::move(job));
+      } else {
+        work_queue_.push_back(std::move(job));
+      }
     }
     work_queue_ready_.notify_one();
   }
@@ -149,7 +166,7 @@ class work_queue {
   }
 
  private:
-  std::queue<std::unique_ptr<JobT>> work_queue_;
+  std::deque<std::unique_ptr<JobT>> work_queue_;
   std::mutex work_queue_mtx_;
   std::condition_variable work_queue_ready_;
   bool closed_{false};
