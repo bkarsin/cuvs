@@ -21,6 +21,7 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 class ball_gather_finalize final : public cpu_job {
+  template <typename DataT>
   friend class build_executor;
 
  public:
@@ -46,7 +47,7 @@ class ball_gather_finalize final : public cpu_job {
   }
 
  private:
-  void accept(build_executor& executor) override;
+  void accept(build_job_visitor& executor) override;
 
   void execute_impl() override
   {

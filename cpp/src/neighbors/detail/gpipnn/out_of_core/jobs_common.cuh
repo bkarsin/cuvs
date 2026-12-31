@@ -23,8 +23,24 @@
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
+template <typename DataT>
 class build_executor;
+template <typename DataT>
 struct build_workspace;
+
+// template <typename DataT>
+// class stage_ball_carve_round;
+class ball_carve_round;
+class ball_gather_finalize;
+
+// Jobs operate on half data and dispatch follow-up work independently of the input datatype.
+class build_job_visitor {
+ public:
+  virtual ~build_job_visitor() = default;
+
+  virtual void visit(ball_carve_round& job) = 0;
+  virtual void visit(ball_gather_finalize& job) = 0;
+};
 
 template <typename... Args>
 class compute_job;
@@ -66,6 +82,7 @@ class compute_job_synchronizer {
 
 template <typename... Args>
 class compute_job {
+  template <typename DataT>
   friend class build_executor;
 
  public:
@@ -87,7 +104,7 @@ class compute_job {
   compute_job_synchronizer& synchronizer_;
 
   // Jobs that need executor follow-up work override this hook.
-  virtual void accept(build_executor&) {}
+  virtual void accept(build_job_visitor&) {}
 };
 
 class cpu_job : public compute_job<> {
@@ -106,14 +123,21 @@ class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cud
 };
 
 // For copies between pageable and pinned host memory. The workspace outlives the job.
+template <typename DataT>
 class data_staging_job : public cpu_job {
+  friend class build_executor<DataT>;
+
  protected:
-  data_staging_job(compute_job_synchronizer& synchronizer, build_workspace& workspace)
+  data_staging_job(compute_job_synchronizer& synchronizer, build_workspace<DataT>& workspace)
     : cpu_job{synchronizer}, workspace_{workspace}
   {
   }
 
-  build_workspace& workspace_;
+  // Staging retains the input datatype, unlike the half-only compute jobs.
+  using cpu_job::accept;
+  virtual void accept(build_executor<DataT>&) {}
+
+  build_workspace<DataT>& workspace_;
   // std::optional<std::variant<std::unique_ptr<cpu_job>, std::unique_ptr<gpu_job>>> next_job_;
 };
 
@@ -165,7 +189,8 @@ class work_queue {
 };
 
 class cpu_work_queue final : public work_queue<cpu_job> {};
-class data_staging_work_queue final : public work_queue<data_staging_job> {};
+template <typename DataT>
+class data_staging_work_queue final : public work_queue<data_staging_job<DataT>> {};
 class gpu_work_queue final : public work_queue<gpu_job> {};
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

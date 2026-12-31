@@ -243,8 +243,9 @@ class resource_lease {
   std::shared_ptr<leased_resource> resource_;
 };
 
-// Only for CUDA 13
-class pinned_pool {
+// Shared backing storage. CUDA retains freed allocations for reuse across leases and builds.
+// Only for CUDA 13.
+class pinned_pool_memory {
   struct pool_handle {
     cudaMemPool_t value{};
 
@@ -272,12 +273,9 @@ class pinned_pool {
   };
 
  public:
-  explicit pinned_pool(std::ptrdiff_t max_resources_in_flight)
+  pinned_pool_memory()
   try
-    : mr_{pool_.value},
-      reclaim_stream_{rmm::cuda_stream::flags::non_blocking},
-      notifier_{std::make_shared<std::counting_semaphore<>>(
-        validate_max_resources_in_flight(max_resources_in_flight))} {
+    : mr_{pool_.value} {
     // Make the host pool accessible to the current GPU.
     int device;
     RAFT_CUDA_TRY(cudaGetDevice(&device));
@@ -304,12 +302,51 @@ class pinned_pool {
     std::terminate();
   }
 
+  pinned_pool_memory(pinned_pool_memory const&)                    = delete;
+  auto operator=(pinned_pool_memory const&) -> pinned_pool_memory& = delete;
+
+  [[nodiscard]] auto resource() noexcept -> rmm::device_async_resource_ref { return mr_; }
+
+ private:
+  pool_handle pool_;
+  rmm::mr::cuda_async_view_memory_resource mr_;
+};
+
+// Keep warmed memory with the RAFT handle. Each device has its own access configuration.
+class pinned_pool_cache {
+ public:
+  auto get() -> std::shared_ptr<pinned_pool_memory>
+  {
+    int device = 0;
+    RAFT_CUDA_TRY(cudaGetDevice(&device));
+    std::scoped_lock lock(mutex_);
+    auto& memory = pools_[device];
+    if (!memory) { memory = std::make_shared<pinned_pool_memory>(); }
+    return memory;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::map<int, std::shared_ptr<pinned_pool_memory>> pools_;
+};
+
+// Independent admission control and reclamation over shared, cached pinned memory.
+class pinned_pool {
+ public:
+  pinned_pool(std::ptrdiff_t max_resources_in_flight, raft::resources const& res)
+    : memory_{raft::resource::get_custom_resource<pinned_pool_cache>(res)->get()},
+      reclaim_stream_{rmm::cuda_stream::flags::non_blocking},
+      notifier_{std::make_shared<std::counting_semaphore<>>(
+        validate_max_resources_in_flight(max_resources_in_flight))}
+  {
+  }
+
   pinned_pool(pinned_pool const&)                    = delete;
   auto operator=(pinned_pool const&) -> pinned_pool& = delete;
 
   ~pinned_pool()
   {
-    // Finish frees and permit-release callbacks before destroying the persistent CUDA pool.
+    // Finish this instance's frees and permit-release callbacks before releasing shared storage.
     RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(reclaim_stream_.value()));
   }
 
@@ -317,7 +354,7 @@ class pinned_pool {
 
   [[nodiscard]] auto resource() -> resource_lease
   {
-    return resource_lease{mr_, notifier_, cuda::stream_ref{reclaim_stream_.value()}};
+    return resource_lease{memory_->resource(), notifier_, cuda::stream_ref{reclaim_stream_.value()}};
   }
 
  private:
@@ -330,34 +367,11 @@ class pinned_pool {
     return max_resources_in_flight;
   }
 
-  pool_handle pool_;
-  rmm::mr::cuda_async_view_memory_resource mr_;
+  // Declared first so backing storage outlives the reclamation stream.
+  std::shared_ptr<pinned_pool_memory> memory_;
   rmm::cuda_stream reclaim_stream_;
   std::shared_ptr<std::counting_semaphore<>> notifier_;
 };
-
-// Keep warmed pinned allocations with the RAFT handle across builds. Cache each lease limit
-// separately so changing build parameters does not change a pool used by an outstanding job.
-class pinned_pool_cache {
- public:
-  auto get(std::ptrdiff_t max_resources_in_flight) -> pinned_pool&
-  {
-    std::scoped_lock lock(mutex_);
-    auto& pool = pools_[max_resources_in_flight];
-    if (!pool) { pool = std::make_unique<pinned_pool>(max_resources_in_flight); }
-    return *pool;
-  }
-
- private:
-  std::mutex mutex_;
-  std::map<std::ptrdiff_t, std::unique_ptr<pinned_pool>> pools_;
-};
-
-inline auto get_pinned_pool(raft::resources const& res, std::ptrdiff_t max_resources_in_flight)
-  -> pinned_pool&
-{
-  return raft::resource::get_custom_resource<pinned_pool_cache>(res)->get(max_resources_in_flight);
-}
 
 class gpu_buffer {
  public:

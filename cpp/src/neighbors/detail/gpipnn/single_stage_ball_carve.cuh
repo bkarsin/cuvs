@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -39,18 +40,45 @@ using cuvs::neighbors::detail::cuda_event;
 
 class host_ball_accumulator;
 
-class single_stage_ball_carve final : public gpu_job {
+// template <typename DataT>
+// class stage_ball_carve_round : public data_staging_job<DataT> {
+//   friend class build_executor<DataT>;
+//
+//  public:
+//   stage_ball_carve_round(compute_job_synchronizer& synchronizer,
+//                         build_workspace<DataT>& workspace,
+//                         ball_carve_round_context&& carve_round,
+//                         std::shared_ptr<host_ball_accumulator> output_acc)
+//     : data_staging_job<DataT>{synchronizer, workspace},
+//       carve_round_{std::move(carve_round)},
+//       output_acc_{std::move(output_acc)}
+//   {
+//   }
+//
+//   void accept(build_executor<DataT>& executor) override;
+//
+//  private:
+//   using data_staging_job<DataT>::accept;
+//
+//   void execute_impl() override { std::cout << "Staging data for ball carve\n"; }
+//
+//   ball_carve_round_context carve_round_;
+//   std::shared_ptr<host_ball_accumulator> output_acc_;
+// };
+
+class ball_carve_round final : public gpu_job {
+  template <typename DataT>
   friend class build_executor;
 
  public:
-  single_stage_ball_carve(compute_job_synchronizer& synchronizer,
-                          ball_carve_round&& carve_round,
-                          std::shared_ptr<host_ball_accumulator> output_acc,
-                          raft::device_vector_view<const id_t, int64_t> leaders,
-                          raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-                          raft::device_vector_view<const float, int64_t> norms,
-                          gpu_buffer& device_buffer,
-                          pinned_pool& pinned_host_pool)
+  ball_carve_round(compute_job_synchronizer& synchronizer,
+                   ball_carve_round_context&& carve_round,
+                   std::shared_ptr<host_ball_accumulator> output_acc,
+                   raft::device_vector_view<const id_t, int64_t> leaders,
+                   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+                   raft::device_vector_view<const float, int64_t> norms,
+                   gpu_buffer& device_buffer,
+                   pinned_pool& pinned_comp_pool)
     : gpu_job{synchronizer},
       carve_round_{std::move(carve_round)},
       output_acc_{std::move(output_acc)},
@@ -58,11 +86,11 @@ class single_stage_ball_carve final : public gpu_job {
       dataset_{dataset},
       norms_{norms},
       device_buffer_{device_buffer},
-      pinned_host_pool_{pinned_host_pool}
+      pinned_comp_pool_{pinned_comp_pool}
   {
   }
 
-  void accept(build_executor& executor) override;
+  void accept(build_job_visitor& executor) override;
 
  private:
   void execute_impl(raft::resources const& compute_res,
@@ -119,7 +147,7 @@ class single_stage_ball_carve final : public gpu_job {
                            .seed         = 0};
     }
 
-    auto pinned_mr = out_pinned_resource_.emplace(pinned_host_pool_.resource()).get();
+    auto pinned_mr = out_pinned_resource_.emplace(pinned_comp_pool_.resource()).get();
 
     rmm::device_uvector<run_plan> run_plan_buffer{
       static_cast<std::size_t>(n_runs), h2d_copy_stream, pinned_mr};
@@ -258,13 +286,13 @@ class single_stage_ball_carve final : public gpu_job {
     // **************************************** //
   }
 
-  ball_carve_round carve_round_;
+  ball_carve_round_context carve_round_;
   std::shared_ptr<host_ball_accumulator> output_acc_;  // Transferred to the CPU finalizer.
   raft::device_vector_view<const id_t, int64_t> leaders_;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;
   raft::device_vector_view<const float, int64_t> norms_;
   gpu_buffer& device_buffer_;
-  pinned_pool& pinned_host_pool_;
+  pinned_pool& pinned_comp_pool_;
 
   // Declare the lease before the buffers so it outlives them. // TODO(sdickman): check if this is still needed
   std::optional<resource_lease> out_pinned_resource_;

@@ -306,7 +306,7 @@ struct round_config {
   int64_t max_leaders;
 };
 
-struct ball_carve_round {
+struct ball_carve_round_context {
   std::variant<staged_runs, runs> leaves;
   std::size_t round{};
   const std::vector<round_config>& round_configs;

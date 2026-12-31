@@ -48,9 +48,11 @@
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
-class build_executor {
-  friend void dispatch_worker_job(build_executor& executor, cpu_job& job);
-  friend void dispatch_worker_job(build_executor& executor, gpu_job& job);
+template <typename DataT>
+class build_executor : public build_job_visitor {
+  friend void dispatch_worker_job<DataT>(build_executor& executor, cpu_job& job);
+  friend void dispatch_worker_job<DataT>(build_executor& executor, gpu_job& job);
+  friend void dispatch_worker_job<DataT>(build_executor& executor, data_staging_job<DataT>& job);
 
  public:
   build_executor(raft::resources const& res, const index_params& params)
@@ -76,8 +78,8 @@ class build_executor {
       }
       for (std::size_t worker_id = 0; worker_id < num_data_staging_threads; ++worker_id) {
         data_staging_threads_.emplace_back([this, worker_id] {
-          data_staging_worker{data_staging_queue_, worker_id, "Data Staging Worker"}.run_worker(
-            *this);
+          data_staging_worker<DataT>{data_staging_queue_, worker_id, "Data Staging Worker"}
+            .run_worker(*this);
         });
       }
       gpu_thread_ = std::thread{[this, device] {
@@ -91,33 +93,30 @@ class build_executor {
     }
   }
 
-  ~build_executor() noexcept { stop_workers(); }
+  ~build_executor() noexcept override { stop_workers(); }
 
-  template <typename DataT>
   void build_pipnn(raft::device_matrix_view<const DataT, int64_t, raft::row_major> dataset,
-                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+                  raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
   {
-    build_pipnn(dataset_view<DataT>{dataset}, graph);
+    build_pipnn(dataset_view{dataset}, graph);
   }
 
-  template <typename DataT>
   void build_pipnn(raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,
-                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+                  raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
   {
-    build_pipnn(dataset_view<DataT>{dataset}, graph);
+    build_pipnn(dataset_view{dataset}, graph);
   }
 
-  void visit(single_stage_ball_carve& job);
-  void visit(ball_gather_finalize& job);
+  // void visit(stage_ball_carve_round<DataT>& job);
+  void visit(ball_carve_round& job) override;
+  void visit(ball_gather_finalize& job) override;
 
  private:
-  template <typename DataT>
   using dataset_view = std::variant<raft::host_matrix_view<const DataT, int64_t, raft::row_major>,
-                                    raft::device_matrix_view<const DataT, int64_t, raft::row_major>>;
+                                   raft::device_matrix_view<const DataT, int64_t, raft::row_major>>;
 
-  template <typename DataT>
-  void build_pipnn(dataset_view<DataT> dataset,
-                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph);
+  void build_pipnn(dataset_view dataset,
+                  raft::device_matrix_view<id_t, int64_t, raft::row_major> graph);
 
   void stop_workers() noexcept
   {
@@ -143,6 +142,12 @@ class build_executor {
     job.accept(*this);
   }
 
+  void execute(data_staging_job<DataT>& job)
+  {
+    job.execute_impl();
+    job.accept(*this);
+  }
+
   void execute(gpu_job& job)
   {
     job.execute_impl(
@@ -154,7 +159,7 @@ class build_executor {
   const index_params params_;
   compute_job_synchronizer job_synchronizer_;
   cpu_work_queue cpu_queue_;
-  data_staging_work_queue data_staging_queue_;
+  data_staging_work_queue<DataT> data_staging_queue_;
   gpu_work_queue gpu_queue_;
   rmm::cuda_stream h2d_stream_;
   rmm::cuda_stream d2h_stream_;
@@ -164,16 +169,12 @@ class build_executor {
   std::thread gpu_thread_;
 
   // Setup populates the workspace; later jobs borrow it until the build drains.
-  std::optional<build_workspace> build_workspace_;
+  std::unique_ptr<build_workspace<DataT>> build_workspace_;
 };
 
-inline void dispatch_worker_job(build_executor& executor, cpu_job& job) { executor.execute(job); } // TODO(sdickman) define this worker logic cleaner in terms of the headers
-
-inline void dispatch_worker_job(build_executor& executor, gpu_job& job) { executor.execute(job); }
-
 template <typename DataT>
-void build_executor::build_pipnn(dataset_view<DataT> dataset,
-                                 raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
+void build_executor<DataT>::build_pipnn(dataset_view dataset,
+                                       raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
 {
   const auto* device_dataset =
     std::get_if<raft::device_matrix_view<const DataT, int64_t, raft::row_major>>(&dataset);
@@ -190,13 +191,16 @@ void build_executor::build_pipnn(dataset_view<DataT> dataset,
   check_params(params_, n_rows, dim, graph);
 
   const auto stream = raft::resource::get_cuda_stream(res_).get();
-  auto& workspace   = build_workspace_.emplace(graph);
+  constexpr int64_t kDataChunks = 10;
   // Keep the leader plan alive through the setup synchronization, including on failure.
   run_plan plan{};
 
   try {
+    build_workspace_ = std::make_unique<build_workspace<DataT>>(
+      res_, params_, *device_dataset, graph, kDataChunks);
+    auto& workspace    = *build_workspace_;
     const auto mr      = raft::resource::get_workspace_resource_ref(res_);
-    auto& storage      = workspace.storage.emplace(res_, params_, stream, mr);
+    auto& storage      = workspace.gpu_workspace.value();
     auto& half_storage = storage.half_storage;
     auto& norms        = storage.norms;
     auto& leaders      = storage.leaders;
@@ -204,10 +208,12 @@ void build_executor::build_pipnn(dataset_view<DataT> dataset,
     const bool normalize     = params_.metric == cuvs::distance::DistanceType::CosineExpanded;
     const half* scoring_data = nullptr;
     if constexpr (std::is_same_v<DataT, half>) {
-      if (!normalize) { scoring_data = device_dataset->data_handle(); }
+      if (!normalize) {
+        raft::copy(half_storage.data(), device_dataset->data_handle(), n_rows * dim, stream);
+        scoring_data = half_storage.data();
+      }
     }
     if (scoring_data == nullptr) {
-      half_storage.resize(n_rows * dim, stream);
       rmm::device_uvector<int> overflowed(0, stream, mr);
       if (normalize) {
         raft::launch_kernel(res_,
@@ -258,11 +264,7 @@ void build_executor::build_pipnn(dataset_view<DataT> dataset,
       scoring_data = half_storage.data();
     }
 
-    norms.resize(n_rows, stream);
     row_norms(scoring_data, n_rows, dim, norms.data(), stream);
-    workspace.scoring_view =
-      raft::make_device_matrix_view<const half, int64_t, raft::row_major>(scoring_data, n_rows, dim);
-    workspace.norms_view = raft::make_device_vector_view<const float, int64_t>(norms.data(), n_rows);
 
     // Round 0 samples leaders over the full dataset, using the same strided identity membership.
     const auto leader_cap   = std::min<int64_t>(params_.max_leaders, n_rows);
@@ -311,13 +313,12 @@ void build_executor::build_pipnn(dataset_view<DataT> dataset,
                         int64_t{1},
                         leaders.data());
 
-    constexpr int64_t kInitChunks = 10;
-    const auto chunk_size         = n_rows / kInitChunks;
-    const auto remainder          = n_rows % kInitChunks;
+    const auto chunk_size = n_rows / workspace.data_chunks;
+    const auto remainder  = n_rows % workspace.data_chunks;
     std::vector<runs> initial_runs;
-    initial_runs.reserve(kInitChunks);
+    initial_runs.reserve(workspace.data_chunks);
     int64_t begin = 0;
-    for (int64_t chunk_idx = 0; chunk_idx < kInitChunks; ++chunk_idx) {
+    for (int64_t chunk_idx = 0; chunk_idx < workspace.data_chunks; ++chunk_idx) {
       const auto size = chunk_size + (chunk_idx == 0 ? remainder : 0);
       if (size == 0) { break; }
       auto& chunk = initial_runs.emplace_back(stream, mr);
@@ -342,18 +343,18 @@ void build_executor::build_pipnn(dataset_view<DataT> dataset,
     gpu_queue_.push_job(std::make_unique<launch_gpipnn_build>(job_synchronizer_));
     for (auto& chunk : initial_runs) {
       // TODO(sdickman): Pass only the round number, without the round configs.
-      ball_carve_round init_ball{.leaves         = std::move(chunk),
-                                 .round          = 0,
-                                 .round_configs  = workspace.round_configs,
-                                 .default_config = workspace.default_round_config};
-      gpu_queue_.push_job(std::make_unique<single_stage_ball_carve>(job_synchronizer_,
-                                                                   std::move(init_ball),
-                                                                   ball_acc,
-                                                                   leaders_view,
-                                                                   workspace.scoring_view.value(),
-                                                                   workspace.norms_view.value(),
-                                                                   storage.device_buffer,
-                                                                   storage.pinned_host_pool));
+      ball_carve_round_context init_ball{.leaves         = std::move(chunk),
+                                         .round          = 0,
+                                         .round_configs  = workspace.round_configs,
+                                         .default_config = workspace.default_round_config};
+      gpu_queue_.push_job(std::make_unique<ball_carve_round>(job_synchronizer_,
+                                                           std::move(init_ball),
+                                                           ball_acc,
+                                                           leaders_view,
+                                                           storage.scoring_view.value(),
+                                                           storage.norms_view.value(),
+                                                           workspace.device_buffer,
+                                                           workspace.pinned_comp_pool));
     }
     job_synchronizer_.synchronize();
   } catch (...) {
@@ -366,9 +367,37 @@ void build_executor::build_pipnn(dataset_view<DataT> dataset,
   build_workspace_.reset();
 }
 
-inline void single_stage_ball_carve::accept(build_executor& executor) { executor.visit(*this); } // TODO(sdickman) define this worker logic cleaner in terms of the headers
+// template <typename DataT>
+// void stage_ball_carve_round<DataT>::accept(build_executor<DataT>& executor)
+// {
+//   executor.visit(*this);
+// }
+//
+// // Scaffolding only: the current build path still submits ball_carve_round directly.
+// template <typename DataT>
+// void build_executor<DataT>::visit(stage_ball_carve_round<DataT>& job)
+// {
+//   auto& workspace = job.workspace_;
+//   auto& storage   = workspace.gpu_workspace.value();
+//   const auto leaders_view = raft::make_device_vector_view<const id_t, int64_t>(
+//     storage.leaders.data(), static_cast<int64_t>(storage.leaders.size()));
+//   gpu_queue_.push_job(std::make_unique<ball_carve_round>(job.synchronizer_,
+//                                                        std::move(job.carve_round_),
+//                                                        std::move(job.output_acc_),
+//                                                        leaders_view,
+//                                                        storage.scoring_view.value(),
+//                                                        storage.norms_view.value(),
+//                                                        workspace.device_buffer,
+//                                                        workspace.pinned_comp_pool));
+// }
 
-inline void build_executor::visit(single_stage_ball_carve& job)
+inline void ball_carve_round::accept(build_job_visitor& executor)
+{
+  executor.visit(*this);
+}
+
+template <typename DataT>
+void build_executor<DataT>::visit(ball_carve_round& job)
 {
   // Empty carves still need finalization, but have no copy event to wait on.
   // TODO(sdickman): look if we can handle this logic cleaner (should we use the deleter of the shared pointer?)
@@ -417,25 +446,31 @@ inline void build_executor::visit(single_stage_ball_carve& job)
     RAFT_CUDA_TRY(status);
   }
 
-  log_message("Staged single_stage_ball_carve job");
+  log_message("Staged ball_carve_round job");
 }
 
-inline void ball_gather_finalize::accept(build_executor& executor) { executor.visit(*this); }
+inline void ball_gather_finalize::accept(build_job_visitor& executor)
+{
+  executor.visit(*this);
+}
 
-inline void build_executor::visit(ball_gather_finalize& job)
+template <typename DataT>
+void build_executor<DataT>::visit(ball_gather_finalize& job)
 {
   const auto remaining = job.output_acc_->release();
   if (remaining != 0) { return; }
 
   log_message("Accumulator complete!");
   const auto& workspace = *build_workspace_;
-  gpu_queue_.push_job(std::make_unique<pipnn_completion_job>(job_synchronizer_,
-                                                            std::move(job.output_acc_),
-                                                            params_,
-                                                            workspace.scoring_view.value(),
-                                                            workspace.norms_view.value(),
-                                                            workspace.graph,
-                                                            workspace.build_start));
+  const auto& storage   = workspace.gpu_workspace.value();
+  gpu_queue_.push_job(std::make_unique<pipnn_completion_job>(
+    job_synchronizer_,
+    std::move(job.output_acc_),
+    params_,
+    storage.scoring_view.value(),
+    storage.norms_view.value(),
+    workspace.graph,
+    workspace.build_start));
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

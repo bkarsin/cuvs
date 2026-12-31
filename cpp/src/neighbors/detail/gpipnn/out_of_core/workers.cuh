@@ -17,16 +17,31 @@
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
-// Defined in executor.cuh, where build_executor is complete.
-inline void dispatch_worker_job(build_executor& executor, cpu_job& job);
-inline void dispatch_worker_job(build_executor& executor, gpu_job& job);
+template <typename DataT>
+inline void dispatch_worker_job(build_executor<DataT>& executor, cpu_job& job)
+{
+  executor.execute(job);
+}
+
+template <typename DataT>
+inline void dispatch_worker_job(build_executor<DataT>& executor, gpu_job& job)
+{
+  executor.execute(job);
+}
+
+template <typename DataT>
+inline void dispatch_worker_job(build_executor<DataT>& executor, data_staging_job<DataT>& job)
+{
+  executor.execute(job);
+}
 
 template <typename Job>
 class worker {
  public:
   virtual ~worker() = default;
 
-  void run_worker(build_executor& executor) noexcept
+  template <typename DataT>
+  void run_worker(build_executor<DataT>& executor) noexcept
   {
     try {
       while (auto job = fetch_job()) {
@@ -49,7 +64,7 @@ class worker {
 };
 
 template <typename Job>
-  requires(std::same_as<Job, cpu_job> || std::same_as<Job, data_staging_job>)
+  requires std::derived_from<Job, cpu_job>
 class host_worker final : public worker<Job> {
  public:
   host_worker(work_queue<Job>& queue,
@@ -73,8 +88,9 @@ class host_worker final : public worker<Job> {
   std::string_view name_;
 };
 
-using cpu_worker          = host_worker<cpu_job>;
-using data_staging_worker = host_worker<data_staging_job>;
+using cpu_worker = host_worker<cpu_job>;
+template <typename DataT>
+using data_staging_worker = host_worker<data_staging_job<DataT>>;
 
 class gpu_worker final : public worker<gpu_job> {
  public:
