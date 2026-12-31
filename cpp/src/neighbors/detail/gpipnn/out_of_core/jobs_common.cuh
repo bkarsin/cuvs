@@ -14,10 +14,10 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
 #include <utility>
 #include <variant>
 
@@ -28,8 +28,6 @@ class build_executor;
 template <typename DataT>
 struct build_workspace;
 
-// template <typename DataT>
-// class stage_ball_carve_round;
 class ball_carve_round;
 class ball_gather_finalize;
 
@@ -93,8 +91,12 @@ class compute_job {
 
   virtual ~compute_job() { synchronizer_.record_end(); }
 
+  // A null name omits the worker's dispatch range.
+  [[nodiscard]] auto nvtx_name() const noexcept -> const char* { return nvtx_name_; }
+
  protected:
-  explicit compute_job(compute_job_synchronizer& synchronizer) : synchronizer_{synchronizer}
+  compute_job(compute_job_synchronizer& synchronizer, const char* nvtx_name)
+    : synchronizer_{synchronizer}, nvtx_name_{nvtx_name}
   {
     synchronizer_.record_start();
   }
@@ -105,21 +107,33 @@ class compute_job {
 
   // Jobs that need executor follow-up work override this hook.
   virtual void accept(build_job_visitor&) {}
+
+ private:
+  const char* nvtx_name_;
 };
 
 class cpu_job : public compute_job<> {
  protected:
-  explicit cpu_job(compute_job_synchronizer& synchronizer) : compute_job<>{synchronizer} {}
-};
-
-// Asynchronous GPU jobs must hand off to a tracked child during accept(), or synchronize
-// before returning from execute_impl().
-class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
- protected:
-  explicit gpu_job(compute_job_synchronizer& synchronizer)
-    : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer}
+  cpu_job(compute_job_synchronizer& synchronizer, const char* nvtx_name)
+    : compute_job<>{synchronizer, nvtx_name}
   {
   }
+};
+
+// Asynchronous GPU jobs must hand off to a tracked child, requeue, or synchronize before retiring.
+class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
+  template <typename DataT>
+  friend class build_executor;
+
+ protected:
+  explicit gpu_job(compute_job_synchronizer& synchronizer, const char* nvtx_name = nullptr)
+    : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer,
+                                                                            nvtx_name}
+  {
+  }
+
+ private:
+  bool requeue_requested_ = false;
 };
 
 // For copies between pageable and pinned host memory. The workspace outlives the job.
@@ -128,8 +142,10 @@ class data_staging_job : public cpu_job {
   friend class build_executor<DataT>;
 
  protected:
-  data_staging_job(compute_job_synchronizer& synchronizer, build_workspace<DataT>& workspace)
-    : cpu_job{synchronizer}, workspace_{workspace}
+  data_staging_job(compute_job_synchronizer& synchronizer,
+                   const char* nvtx_name,
+                   build_workspace<DataT>& workspace)
+    : cpu_job{synchronizer, nvtx_name}, workspace_{workspace}
   {
   }
 
@@ -156,7 +172,7 @@ class work_queue {
     if (work_queue_.empty()) { return nullptr; }
 
     auto job = std::move(work_queue_.front());
-    work_queue_.pop();
+    work_queue_.pop_front();
     return job;
   }
 
@@ -166,9 +182,19 @@ class work_queue {
     {
       std::scoped_lock lock(work_queue_mtx_);
       RAFT_EXPECTS(!closed_, "Cannot push a job after the work queue is closed");
-      work_queue_.push(std::move(job));
+      work_queue_.push_back(std::move(job));
     }
     work_queue_ready_.notify_one();
+  }
+
+  void push_jobs(std::list<std::unique_ptr<JobT>>&& jobs)
+  {
+    {
+      std::scoped_lock lock(work_queue_mtx_);
+      RAFT_EXPECTS(!closed_, "Cannot push jobs after the work queue is closed");
+      work_queue_.splice(work_queue_.end(), jobs);
+    }
+    work_queue_ready_.notify_all();
   }
 
   void close()
@@ -182,7 +208,7 @@ class work_queue {
   }
 
  private:
-  std::queue<std::unique_ptr<JobT>> work_queue_;
+  std::list<std::unique_ptr<JobT>> work_queue_;
   std::mutex work_queue_mtx_;
   std::condition_variable work_queue_ready_;
   bool closed_{false};

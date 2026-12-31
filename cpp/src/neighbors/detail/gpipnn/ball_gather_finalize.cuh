@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include "../../../core/nvtx.hpp"
 #include "host_ball_accumulator.cuh"
 #include "out_of_core/jobs_common.cuh"
 #include "out_of_core/resource_management.cuh"
@@ -28,7 +27,8 @@ class ball_gather_finalize final : public cpu_job {
   // Empty carves still finalize, but have no copy buffers to consume.
   ball_gather_finalize(compute_job_synchronizer& synchronizer,
                        std::shared_ptr<host_ball_accumulator> output_acc)
-    : cpu_job{synchronizer}, output_acc_{std::move(output_acc)}
+    : cpu_job{synchronizer, "gpipnn::ball_gather_finalize CPU work"},
+      output_acc_{std::move(output_acc)}
   {
   }
 
@@ -37,7 +37,7 @@ class ball_gather_finalize final : public cpu_job {
                        resource_lease&& pinned_resource,
                        rmm::device_uvector<id_t>&& values,
                        rmm::device_uvector<int64_t>&& slot_begin)
-    : cpu_job{synchronizer},
+    : cpu_job{synchronizer, "gpipnn::ball_gather_finalize CPU work"},
       output_acc_{std::move(output_acc)},
       output_{std::in_place,
               std::move(pinned_resource),
@@ -52,9 +52,6 @@ class ball_gather_finalize final : public cpu_job {
   void execute_impl() override
   {
     if (!output_) { return; }
-
-    cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> finalize_range(
-      "gpipnn::ball_gather_finalize CPU work");
 
     const auto* values     = output_->values.data();
     const auto* slot_begin = output_->slot_begin.data();

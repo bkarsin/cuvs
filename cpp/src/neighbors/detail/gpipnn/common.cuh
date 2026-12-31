@@ -189,23 +189,17 @@ struct finite_max_abs_op {
   }
 };
 
-/** Largest finite magnitude in `[data, data + n)`, or 0 when there is none. */
-inline auto finite_max_abs(raft::resources const& res, const float* data, int64_t n) -> float
+/** Writes the largest finite magnitude in `[data, data + n)` to device memory. */
+inline void finite_max_abs(raft::resources const& res, const float* data, int64_t n, float* out)
 {
-  auto stream = raft::resource::get_cuda_stream(res).get();
-  auto mr = raft::resource::get_workspace_resource_ref(res);
-  rmm::device_uvector<float> out(1, stream, mr);
+  auto stream  = raft::resource::get_cuda_stream(res).get();
+  auto mr      = raft::resource::get_workspace_resource_ref(res);
   size_t bytes = 0;
-  RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
-    nullptr, bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
+  RAFT_CUDA_TRY(
+    cub::DeviceReduce::Reduce(nullptr, bytes, data, out, n, finite_max_abs_op{}, 0.0f, stream));
   rmm::device_uvector<char> workspace(bytes, stream, mr);
   RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
-    workspace.data(), bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
-
-  float max_abs = 0.0f;
-  raft::copy(&max_abs, out.data(), 1, stream);
-  raft::resource::sync_stream(res);
-  return max_abs;
+    workspace.data(), bytes, data, out, n, finite_max_abs_op{}, 0.0f, stream));
 }
 
 /**

@@ -113,10 +113,13 @@ TEST(AnnGpipnnPartition, ResumesFromRound0Accumulator)
   detail::host_ball_accumulator input_acc(4);
   const detail::id_t late_chunk[]  = {2, 4};
   const detail::id_t early_chunk[] = {0};
-  const detail::id_t other_ball[]  = {1, 2, 3};
+  const detail::id_t other_ball[]  = {1, 3};
+  const detail::id_t middle[]      = {2};
   input_acc.copy_chunk(1, late_chunk, 2);
+  input_acc.copy_chunk(1, nullptr, 0);
   input_acc.copy_chunk(1, early_chunk, 1);
-  input_acc.copy_chunk(3, other_ball, 3);
+  input_acc.copy_chunk(3, other_ball, 2);
+  input_acc.copy_chunk(3, middle, 1);
 
   // Both gathered buckets fit round 1's size threshold, so no scores are needed.
   auto data  = raft::make_device_matrix<half, int64_t>(res, kRows, kDim);
@@ -342,6 +345,9 @@ TEST(AnnGpipnnMaxAbs, HintMatchesMeasurementAndRejectsUnderestimate)
     v    = gauss(rng);
     peak = std::max(peak, std::abs(v));
   }
+  // Put the largest magnitude in the last staging chunk.
+  h_data.back() = -8.0f * peak;
+  peak          = std::abs(h_data.back());
   ASSERT_GT(peak, 65504.0f) << "the data has to leave half's range for this to test anything";
 
   auto data = raft::make_device_matrix<float, int64_t>(res, kRows, kDim);
@@ -349,8 +355,9 @@ TEST(AnnGpipnnMaxAbs, HintMatchesMeasurementAndRejectsUnderestimate)
   auto view = raft::make_const_mdspan(data.view());
 
   index_params params;
-  params.graph_degree   = 32;
-  params.max_candidates = 64;
+  params.graph_degree            = 32;
+  params.max_candidates          = 64;
+  params.num_pinned_buffer_slots = 1;
 
   auto build_with = [&](float max_abs) {
     auto p            = params;

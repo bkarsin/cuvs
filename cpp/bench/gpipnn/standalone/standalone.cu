@@ -12,6 +12,7 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 
+#include <cuda_profiler_api.h>
 #include <cuda_runtime_api.h>
 
 #include <nvtx3/nvtx3.hpp>
@@ -47,6 +48,7 @@ struct options {
   uint32_t num_data_staging_threads = 2;
   uint32_t num_pinned_buffer_slots  = 5;
   uint32_t num_gpu_buffer_slots     = 5;
+  bool profile_builds              = false;
 };
 
 auto usage(std::ostream& output, const char* program) -> void
@@ -55,7 +57,7 @@ auto usage(std::ostream& output, const char* program) -> void
          << " --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]\n"
             "       [--k N] [--itopk N] [--min-recall R]\n"
             "       [--num-workers N] [--num-data-staging-threads N]\n"
-            "       [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N]\n";
+            "       [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N] [--profile-builds]\n";
 }
 
 auto parse_options(int argc, char** argv) -> options
@@ -91,6 +93,8 @@ auto parse_options(int argc, char** argv) -> options
       result.num_pinned_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--num-gpu-buffer-slots") {
       result.num_gpu_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
+    } else if (argument == "--profile-builds") {
+      result.profile_builds = true;
     } else {
       throw std::runtime_error("unknown option: " + argument);
     }
@@ -274,17 +278,23 @@ auto main(int argc, char** argv) -> int
     params.num_gpu_buffer_slots     = cli.num_gpu_buffer_slots;
 
     double total_seconds = 0.0;
+    if (cli.profile_builds) { cuda_check(cudaProfilerStart(), "start build capture"); }
     for (uint32_t run = 1; run <= cli.runs; ++run) {
       const std::string range_name = "GPiPNN build iteration " + std::to_string(run);
-      nvtx3::scoped_range iteration_range{range_name};
-      const auto start = std::chrono::steady_clock::now();
-      gpipnn::build_graph(resources, params, dataset.view(), graph.view());
-      raft::resource::sync_stream(resources);
-      const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      double seconds;
+      {
+        // The host range covers the full elapsed time, including worker jobs and synchronization.
+        nvtx3::scoped_range iteration_range{range_name};
+        const auto start = std::chrono::steady_clock::now();
+        gpipnn::build_graph(resources, params, dataset.view(), graph.view());
+        raft::resource::sync_stream(resources);
+        seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      }
       total_seconds += seconds;
       std::cout << "run " << run << ":   " << seconds << " s\n";
     }
+    if (cli.profile_builds) { cuda_check(cudaProfilerStop(), "stop build capture"); }
 
     double recall = 0.0;
     {

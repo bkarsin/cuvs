@@ -306,8 +306,11 @@ struct round_config {
   int64_t max_leaders;
 };
 
+// Round-zero membership is a contiguous range materialized by the carve job.
+struct initial_run : run_layout {};
+
 struct ball_carve_round_context {
-  std::variant<staged_runs, runs> leaves;
+  std::variant<staged_runs, runs, initial_run> leaves;
   std::size_t round{};
   const std::vector<round_config>& round_configs;
   const round_config& default_config;
@@ -585,16 +588,26 @@ inline auto ball_carve(raft::resources const& res,
     std::vector<id_t> h_members;
     std::vector<int64_t> h_offsets{0};
     std::vector<int64_t> h_bucket;
+    std::vector<const std::vector<id_t>*> ordered_chunks;
     const auto& member_chunks = input_acc->member_chunks();
     for (std::size_t slot = 0; slot < member_chunks.size(); ++slot) {
+      ordered_chunks.clear();
       for (const auto& chunk : member_chunks[slot].chunks) {
-        h_members.insert(h_members.end(), chunk.begin(), chunk.end());
+        if (!chunk.empty()) { ordered_chunks.push_back(&chunk); }
       }
-      const auto end = static_cast<int64_t>(h_members.size());
-      if (end == h_offsets.back()) { continue; }
-      // Finalizers append in completion order, but leader sampling depends on member order.
-      std::sort(h_members.begin() + h_offsets.back(), h_members.end());
-      h_offsets.push_back(end);
+      if (ordered_chunks.empty()) { continue; }
+
+      // Round-zero chunks contain ordered IDs from disjoint row ranges. Replay them by ID
+      // because finalizers can arrive in any order and leader sampling depends on member order.
+      std::sort(ordered_chunks.begin(), ordered_chunks.end(), [](const auto* lhs, const auto* rhs) {
+        return lhs->front() < rhs->front();
+      });
+      for (const auto* chunk : ordered_chunks) {
+        h_members.insert(h_members.end(), chunk->begin(), chunk->end());
+      }
+      const auto begin = h_members.begin() + h_offsets.back();
+      if (!std::is_sorted(begin, h_members.end())) { std::sort(begin, h_members.end()); }
+      h_offsets.push_back(static_cast<int64_t>(h_members.size()));
       h_bucket.push_back(static_cast<int64_t>(slot));
     }
     cur.members.resize(h_members.size(), stream);

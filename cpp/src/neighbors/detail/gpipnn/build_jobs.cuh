@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include "../../../core/nvtx.hpp"
 #include "common.cuh"
 #include "direct_edge_prune.cuh"
 #include "fused_leaf_topk.cuh"
@@ -31,19 +30,6 @@
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
-class launch_gpipnn_build final : public gpu_job {
- public:
-  explicit launch_gpipnn_build(compute_job_synchronizer& synchronizer) : gpu_job{synchronizer}
-  {
-  }
-
- private:
-  void execute_impl(raft::resources const&, cuda::stream_ref, cuda::stream_ref) override
-  {
-    log_message("Launched gpipnn build!");
-  }
-};
-
 class pipnn_completion_job final : public gpu_job {
  public:
   pipnn_completion_job(compute_job_synchronizer& synchronizer,
@@ -53,7 +39,7 @@ class pipnn_completion_job final : public gpu_job {
                         raft::device_vector_view<const float, int64_t> norms_view,
                         raft::device_matrix_view<id_t, int64_t, raft::row_major> graph,
                         std::chrono::steady_clock::time_point build_start)
-    : gpu_job{synchronizer},
+    : gpu_job{synchronizer, "gpipnn::pipnn_completion_job"},
       input_acc_{std::move(input_acc)},
       params_{params},
       scoring_view_{scoring_view},
@@ -68,8 +54,6 @@ class pipnn_completion_job final : public gpu_job {
                     cuda::stream_ref,
                     cuda::stream_ref) override
   {
-    cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> completion_range(
-      "gpipnn::pipnn_completion_job");
     auto stream          = raft::resource::get_cuda_stream(compute_res).get();
     const int64_t n_rows = scoring_view_.extent(0);
     // The leaf join merges candidate records into HashPrune's reservoir in batches.

@@ -45,6 +45,7 @@ RAFT_KERNEL gather_padded_kernel(const half* __restrict__ dataset,
                                  const id_t* __restrict__ ids,
                                  const segment_dev* __restrict__ segs,
                                  bool use_query_side,
+                                 int64_t row_begin,
                                  int64_t pad,
                                  int64_t dim,
                                  half* __restrict__ slab)
@@ -64,7 +65,8 @@ RAFT_KERNEL gather_padded_kernel(const half* __restrict__ dataset,
     }
     return;
   }
-  const half* src = dataset + static_cast<int64_t>(ids[begin + local]) * dim;
+  const auto row  = static_cast<int64_t>(ids[begin + local]) - row_begin;
+  const half* src = dataset + row * dim;
   for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
     dst[i] = src[i];
   }
@@ -83,6 +85,7 @@ RAFT_KERNEL gather_padded_vec_kernel(const uint4* __restrict__ dataset,
                                      const id_t* __restrict__ ids,
                                      const segment_dev* __restrict__ segs,
                                      bool use_query_side,
+                                     int64_t row_begin,
                                      int64_t pad,
                                      int64_t vecs_per_row,
                                      int64_t n_slab_rows,
@@ -106,7 +109,8 @@ RAFT_KERNEL gather_padded_vec_kernel(const uint4* __restrict__ dataset,
       *dst = uint4{0u, 0u, 0u, 0u};
       continue;
     }
-    *dst = dataset[static_cast<int64_t>(ids[begin + local]) * vecs_per_row + v];
+    const auto row = static_cast<int64_t>(ids[begin + local]) - row_begin;
+    *dst = dataset[row * vecs_per_row + v];
   }
 }
 
@@ -115,6 +119,7 @@ inline void launch_gather_padded(const half* dataset,
                                  const id_t* ids,
                                  const segment_dev* segs,
                                  bool use_query_side,
+                                 int64_t row_begin,
                                  int64_t pad,
                                  int64_t dim,
                                  int64_t n_slab_rows,
@@ -139,6 +144,7 @@ inline void launch_gather_padded(const half* dataset,
       ids,
       segs,
       use_query_side,
+      row_begin,
       pad,
       vecs_per_row,
       n_slab_rows,
@@ -146,7 +152,7 @@ inline void launch_gather_padded(const half* dataset,
   } else {
     const int threads = static_cast<int>(std::min<int64_t>(dim, 256));
     gather_padded_kernel<<<n_slab_rows, threads, 0, stream>>>(
-      dataset, ids, segs, use_query_side, pad, dim, slab);
+      dataset, ids, segs, use_query_side, row_begin, pad, dim, slab);
   }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
@@ -164,10 +170,12 @@ inline void launch_gather_padded(const half* dataset,
  */
 template <int K>
 RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
-                              const float* __restrict__ norms,
+                              const float* query_norms,
+                              const float* cand_norms,
                               const id_t* __restrict__ query_ids,
                               const id_t* __restrict__ cand_ids,
                               const segment_dev* __restrict__ segs,
+                              int64_t query_row_begin,
                               int64_t rows,
                               int64_t query_pad,
                               int64_t cand_pad,
@@ -192,7 +200,7 @@ RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
   if (local_q >= s.query_count) { return; }
 
   const id_t q_id      = query_ids[s.query_begin + local_q];
-  const float q_norm   = norms[q_id];
+  const float q_norm   = query_norms[static_cast<int64_t>(q_id) - query_row_begin];
   const float* dot_row = dots + row * cand_pad;
   const int64_t n_cand = s.cand_count;
 
@@ -208,7 +216,7 @@ RAFT_KERNEL fused_topk_kernel(const float* __restrict__ dots,
   for (int64_t c = lane; c < n_cand; c += warpSize) {
     const id_t c_id   = cand_ids[s.cand_begin + c];
     const bool masked = exclude_self && c_id == q_id;
-    const float score = masked ? kMaskedScore : q_norm + norms[c_id] - 2.0f * dot_row[c];
+    const float score = masked ? kMaskedScore : q_norm + cand_norms[c_id] - 2.0f * dot_row[c];
     fused_insert_sorted<K>(best,
                            (static_cast<uint64_t>(order_preserving_u32(score)) << 32) |
                              static_cast<uint64_t>(static_cast<uint32_t>(c) ^ salt));
@@ -506,6 +514,12 @@ inline auto plan_batches(const std::vector<segment>& segments,
   return out;
 }
 
+struct scoring_chunk {
+  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
+  raft::device_vector_view<const float, int64_t> norms;
+  int64_t row_begin;  // Global ID of the first row in these views.
+};
+
 struct segmented_topk_context {
   batch_plan batched;
   fused_plan fused;
@@ -516,6 +530,7 @@ struct segmented_topk_context {
   raft::device_vector_view<const id_t, int64_t> cand_ids;
   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset;
   raft::device_vector_view<const float, int64_t> norms;
+  scoring_chunk queries;
 
   bool self_join;
   const int64_t k;
@@ -528,12 +543,14 @@ struct segmented_topk_context {
                                   rmm::device_uvector<segment_dev>& d_segs,
                                   const int64_t k,
                                   rmm::device_async_resource_ref pinned_mr,
-                                  cuda::stream_ref h2d_stream)
+                                  cuda::stream_ref h2d_stream,
+                                  std::optional<scoring_chunk> query_chunk = std::nullopt)
     : d_segs(d_segs),
       query_ids(query_ids),
       cand_ids(cand_ids),
       dataset(dataset),
       norms(norms),
+      queries(query_chunk.value_or(scoring_chunk{dataset, norms, 0})),
       k(k)
   {
     RAFT_EXPECTS(cand_ids.extent(0) < static_cast<int64_t>(kInvalidId),
@@ -550,7 +567,7 @@ struct segmented_topk_context {
 
     // Both paths need the two id arrays to be one array, which is what `leaf_pick_range` passes.
     // Detected here rather than asserted by the caller, so the equality stays a checked fact.
-    const bool same_ids = query_ids.data_handle() == cand_ids.data_handle();
+    const bool same_ids = !query_chunk && query_ids.data_handle() == cand_ids.data_handle();
 
     // The batched path additionally needs *every* segment to score one range against itself, since
     // it gathers a single slab and hands it to the GEMM as both operands. The fused path does not:
@@ -655,10 +672,11 @@ inline void segmented_topk(
     const int64_t nb         = static_cast<int64_t>(b.end - b.begin);
     const int64_t rows       = nb * query_pad;
     const segment_dev* b_seg = ctx.d_segs.data() + b.begin;
-    launch_gather_padded(ctx.dataset.data_handle(),
+    launch_gather_padded(ctx.queries.dataset.data_handle(),
                          ctx.query_ids.data_handle(),
                          b_seg,
                          true,
+                         ctx.queries.row_begin,
                          query_pad,
                          dim,
                          rows,
@@ -672,6 +690,7 @@ inline void segmented_topk(
                            ctx.cand_ids.data_handle(),
                            b_seg,
                            false,
+                           0,
                            cand_pad,
                            dim,
                            nb * cand_pad,
@@ -721,10 +740,12 @@ inline void segmented_topk(
                           threads,
                           fused_topk_kernel<decltype(tag)::value>,
                           dots.data(),
+                          ctx.queries.norms.data_handle(),
                           ctx.norms.data_handle(),
                           ctx.query_ids.data_handle(),
                           ctx.cand_ids.data_handle(),
                           b_seg,
+                          ctx.queries.row_begin,
                           rows,
                           query_pad,
                           cand_pad,

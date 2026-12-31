@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../../../core/nvtx.hpp"
 #include "jobs_common.cuh"
 
 #include <concepts>
@@ -12,27 +13,29 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 template <typename DataT>
-inline void dispatch_worker_job(build_executor<DataT>& executor, cpu_job& job)
+inline void dispatch_worker_job(build_executor<DataT>& executor, std::unique_ptr<cpu_job>& job)
+{
+  executor.execute(*job);
+}
+
+template <typename DataT>
+inline void dispatch_worker_job(build_executor<DataT>& executor, std::unique_ptr<gpu_job>& job)
 {
   executor.execute(job);
 }
 
 template <typename DataT>
-inline void dispatch_worker_job(build_executor<DataT>& executor, gpu_job& job)
+inline void dispatch_worker_job(build_executor<DataT>& executor,
+                                std::unique_ptr<data_staging_job<DataT>>& job)
 {
-  executor.execute(job);
-}
-
-template <typename DataT>
-inline void dispatch_worker_job(build_executor<DataT>& executor, data_staging_job<DataT>& job)
-{
-  executor.execute(job);
+  executor.execute(*job);
 }
 
 template <typename Job>
@@ -45,7 +48,9 @@ class worker {
   {
     try {
       while (auto job = fetch_job()) {
-        dispatch_worker_job(executor, *job);
+        std::optional<cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs>> job_range;
+        if (const auto* name = job->nvtx_name()) { job_range.emplace(name); }
+        dispatch_worker_job(executor, job);
       }
       log_message(to_string(), ": Exiting after queue close");
     } catch (const std::exception& error) {

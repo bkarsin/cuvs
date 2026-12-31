@@ -27,7 +27,7 @@ usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
   --num-data-staging-threads N  pageable/pinned host copy threads (default: 2)
   --num-pinned-buffer-slots N  concurrent pinned-host resource leases (default: 5)
   --num-gpu-buffer-slots N     round-robin device event slots (default: 5)
-  --nsys                     profile with CUDA/NVTX tracing, GPU metrics, and GPU memory usage
+  --nsys                     profile only the build iterations with CUDA/NVTX tracing and GPU metrics
   --nsys-output PREFIX       report prefix (default: ./gpipnn_standalone_nsys)
   --gpu-metrics-frequency HZ GPU metric sampling rate (default: 10000)
 EOF
@@ -73,6 +73,8 @@ if (( USE_NSYS == 1 )); then
   # delaying GPU submissions and introducing artificial gaps in the pipeline.
   exec nsys profile \
     --trace=cuda,nvtx \
+    --capture-range=cudaProfilerApi \
+    --capture-range-end=stop \
     --cuda-memory-usage=true \
     --sample=none \
     --cpuctxsw=none \
@@ -80,7 +82,7 @@ if (( USE_NSYS == 1 )); then
     --gpu-metrics-frequency="${GPU_METRICS_FREQUENCY}" \
     --force-overwrite=true \
     --output="${NSYS_OUTPUT}" \
-    "${BIN}" "${PROGRAM_ARGS[@]}"
+    "${BIN}" --profile-builds "${PROGRAM_ARGS[@]}"
 fi
 
 exec "${BIN}" "${PROGRAM_ARGS[@]}"
