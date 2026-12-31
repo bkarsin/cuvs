@@ -22,6 +22,8 @@ class host_ball_accumulator {
   explicit host_ball_accumulator(std::size_t n_leaders) : member_chunks_(n_leaders) {}
   host_ball_accumulator(const host_ball_accumulator&) = delete;
 
+  // Add a reference to the host ball accumulator
+  // TODO(sdickman): move the logic from the accumulator to something like the workspace?
   void add_reference(std::size_t count = 1) noexcept
   {
     pending_chunks_.fetch_add(count, std::memory_order_relaxed);
@@ -45,7 +47,12 @@ class host_ball_accumulator {
   }
 
   // Read only after all chunk writers have released their references.
-  [[nodiscard]] const auto& member_chunks() const noexcept { return member_chunks_; }
+  [[nodiscard]] auto member_chunks() const -> const auto&
+  {
+    RAFT_EXPECTS(pending_chunks_.load(std::memory_order_acquire) == 0,
+                 "Cannot read member chunks while references remain");
+    return member_chunks_;
+  }
 
  private:
   struct member_buffer {

@@ -113,7 +113,7 @@ struct index_params : cuvs::neighbors::index_params {
   /** Maximum number of concurrent leases from the shared pinned-host memory pool. */
   uint32_t num_pinned_buffer_slots = 5;
   /** Number of round-robin device buffer slots, each with its own pool and completion event. */
-  uint32_t num_gpu_buffer_slots = 3;
+  uint32_t num_gpu_buffer_slots = 5;
   /**
    * Largest absolute value the dataset contains, or 0 to measure it.
    *
@@ -135,6 +135,8 @@ struct index_params : cuvs::neighbors::index_params {
   float dataset_max_abs = 0.0f;
   /** Seed for leader sampling and LSH hyperplane generation. */
   uint64_t seed = 137ULL;
+  /** Number of CPU threads reserved for copies between pageable and pinned host memory. */
+  uint32_t num_data_staging_threads = 2;
 };
 
 static_assert(std::is_aggregate_v<index_params>);

@@ -16,13 +16,15 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <utility>
+#include <variant>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 class build_executor;
-class gpu_data_stager;
+struct build_workspace;
 
 template <typename... Args>
 class compute_job;
@@ -96,16 +98,23 @@ class cpu_job : public compute_job<> {
 // Asynchronous GPU jobs must hand off to a tracked child during accept(), or synchronize
 // before returning from execute_impl().
 class gpu_job : public compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref> {
-  friend class gpu_data_stager;
-
  protected:
   explicit gpu_job(compute_job_synchronizer& synchronizer)
     : compute_job<raft::resources const&, cuda::stream_ref, cuda::stream_ref>{synchronizer}
   {
   }
+};
 
-  // Jobs that consume staged input override this hook.
-  virtual void load_staged_data(gpu_data_stager&) {}
+// For copies between pageable and pinned host memory. The workspace outlives the job.
+class data_staging_job : public cpu_job {
+ protected:
+  data_staging_job(compute_job_synchronizer& synchronizer, build_workspace& workspace)
+    : cpu_job{synchronizer}, workspace_{workspace}
+  {
+  }
+
+  build_workspace& workspace_;
+  // std::optional<std::variant<std::unique_ptr<cpu_job>, std::unique_ptr<gpu_job>>> next_job_;
 };
 
 // The queue must outlive all workers that reference it.
@@ -156,6 +165,7 @@ class work_queue {
 };
 
 class cpu_work_queue final : public work_queue<cpu_job> {};
+class data_staging_work_queue final : public work_queue<data_staging_job> {};
 class gpu_work_queue final : public work_queue<gpu_job> {};
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

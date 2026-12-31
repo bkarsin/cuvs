@@ -7,11 +7,13 @@
 
 #include "jobs_common.cuh"
 
+#include <concepts>
 #include <cstddef>
 #include <exception>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
@@ -46,25 +48,33 @@ class worker {
   [[nodiscard]] virtual auto fetch_job() -> std::unique_ptr<Job> = 0;
 };
 
-class cpu_worker final : public worker<cpu_job> {
+template <typename Job>
+  requires(std::same_as<Job, cpu_job> || std::same_as<Job, data_staging_job>)
+class host_worker final : public worker<Job> {
  public:
-  cpu_worker(cpu_work_queue& queue, std::size_t worker_id) noexcept
-    : queue_{queue}, worker_id_{worker_id}
+  host_worker(work_queue<Job>& queue,
+              std::size_t worker_id,
+              std::string_view name = "CPU Worker") noexcept
+    : queue_{queue}, worker_id_{worker_id}, name_{name}
   {
   }
 
  protected:
   [[nodiscard]] auto to_string() const -> std::string override
   {
-    return "CPU Worker " + std::to_string(worker_id_);
+    return std::string{name_} + " " + std::to_string(worker_id_);
   }
 
-  [[nodiscard]] auto fetch_job() -> std::unique_ptr<cpu_job> override { return queue_.pop_job(); }
+  [[nodiscard]] auto fetch_job() -> std::unique_ptr<Job> override { return queue_.pop_job(); }
 
  private:
-  cpu_work_queue& queue_;
+  work_queue<Job>& queue_;
   std::size_t worker_id_;
+  std::string_view name_;
 };
+
+using cpu_worker          = host_worker<cpu_job>;
+using data_staging_worker = host_worker<data_staging_job>;
 
 class gpu_worker final : public worker<gpu_job> {
  public:

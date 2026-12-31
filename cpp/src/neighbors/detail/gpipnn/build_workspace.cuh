@@ -79,7 +79,7 @@ struct build_workspace {
 
   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph;
   std::chrono::steady_clock::time_point build_start;
-  // Created on the GPU worker by the setup job before submitting any carves.
+  // Created inline before submitting any carves.
   std::optional<gpu_storage> storage;
   std::exception_ptr setup_failure;
   std::optional<raft::device_matrix_view<const half, int64_t, raft::row_major>> scoring_view;

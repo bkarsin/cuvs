@@ -1,6 +1,8 @@
 CompileFlags:
   Add:
     - -std=c++20
+    # Header-only checks can inherit a compile command without cuVS's source include path.
+    - -I/gqe/sdickman/cuvs/cpp/include
     - -isystem
     - /gqe/sdickman/micromamba/envs/cuvs/include
     - -include

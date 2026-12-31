@@ -38,14 +38,15 @@ struct matrix {
 
 struct options {
   std::string dataset;
-  uint32_t degree                  = 64;
-  uint32_t runs                    = 1;
-  uint32_t k                       = 10;
-  uint32_t itopk                   = 128;
-  double min_recall                = 0.9;
-  uint32_t num_workers             = 3;
-  uint32_t num_pinned_buffer_slots = 5;
-  uint32_t num_gpu_buffer_slots    = 3;
+  uint32_t degree                   = 64;
+  uint32_t runs                     = 1;
+  uint32_t k                        = 10;
+  uint32_t itopk                    = 128;
+  double min_recall                 = 0.9;
+  uint32_t num_workers              = 4;
+  uint32_t num_data_staging_threads = 2;
+  uint32_t num_pinned_buffer_slots  = 5;
+  uint32_t num_gpu_buffer_slots     = 5;
 };
 
 auto usage(std::ostream& output, const char* program) -> void
@@ -53,8 +54,8 @@ auto usage(std::ostream& output, const char* program) -> void
   output << "usage: " << program
          << " --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]\n"
             "       [--k N] [--itopk N] [--min-recall R]\n"
-            "       [--num-workers N] [--num-pinned-buffer-slots N]\n"
-            "       [--num-gpu-buffer-slots N]\n";
+            "       [--num-workers N] [--num-data-staging-threads N]\n"
+            "       [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N]\n";
 }
 
 auto parse_options(int argc, char** argv) -> options
@@ -84,6 +85,8 @@ auto parse_options(int argc, char** argv) -> options
       result.min_recall = std::stod(value());
     } else if (argument == "--num-workers") {
       result.num_workers = static_cast<uint32_t>(std::stoul(value()));
+    } else if (argument == "--num-data-staging-threads") {
+      result.num_data_staging_threads = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--num-pinned-buffer-slots") {
       result.num_pinned_buffer_slots = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--num-gpu-buffer-slots") {
@@ -96,8 +99,8 @@ auto parse_options(int argc, char** argv) -> options
   if (result.runs == 0) { throw std::runtime_error("--runs must be positive"); }
   if (result.k == 0) { throw std::runtime_error("--k must be positive"); }
   if (result.itopk < result.k) { throw std::runtime_error("--itopk must be at least --k"); }
-  if (result.num_workers == 0 || result.num_pinned_buffer_slots == 0 ||
-      result.num_gpu_buffer_slots == 0) {
+  if (result.num_workers == 0 || result.num_data_staging_threads == 0 ||
+      result.num_pinned_buffer_slots == 0 || result.num_gpu_buffer_slots == 0) {
     throw std::runtime_error("worker and resource slot counts must be positive");
   }
   if (result.min_recall < 0.0 || result.min_recall > 1.0) {
@@ -240,6 +243,7 @@ auto main(int argc, char** argv) -> int
               << "degree:  " << degree << '\n'
               << "runs:    " << cli.runs << '\n'
               << "pipeline: workers=" << cli.num_workers
+              << ", staging threads=" << cli.num_data_staging_threads
               << ", pinned leases=" << cli.num_pinned_buffer_slots
               << ", device event slots=" << cli.num_gpu_buffer_slots << '\n'
               << "validation: recall@" << cli.k << " >= " << cli.min_recall << " at itopk "
@@ -262,11 +266,12 @@ auto main(int argc, char** argv) -> int
     host.data.shrink_to_fit();
 
     gpipnn::index_params params;
-    params.graph_degree            = degree;
-    params.max_candidates          = std::max<uint32_t>(params.max_candidates, degree);
-    params.num_workers             = cli.num_workers;
-    params.num_pinned_buffer_slots = cli.num_pinned_buffer_slots;
-    params.num_gpu_buffer_slots    = cli.num_gpu_buffer_slots;
+    params.graph_degree             = degree;
+    params.max_candidates           = std::max<uint32_t>(params.max_candidates, degree);
+    params.num_workers              = cli.num_workers;
+    params.num_data_staging_threads = cli.num_data_staging_threads;
+    params.num_pinned_buffer_slots  = cli.num_pinned_buffer_slots;
+    params.num_gpu_buffer_slots     = cli.num_gpu_buffer_slots;
 
     double total_seconds = 0.0;
     for (uint32_t run = 1; run <= cli.runs; ++run) {
