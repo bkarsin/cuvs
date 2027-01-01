@@ -150,11 +150,9 @@ class data_staging_job : public cpu_job {
   }
 
   // Staging retains the input datatype, unlike the half-only compute jobs.
-  using cpu_job::accept;
-  virtual void accept(build_executor<DataT>&) {}
+  virtual void accept_staging(build_executor<DataT>&) = 0;
 
   build_workspace<DataT>& workspace_;
-  // std::optional<std::variant<std::unique_ptr<cpu_job>, std::unique_ptr<gpu_job>>> next_job_;
 };
 
 // The queue must outlive all workers that reference it.

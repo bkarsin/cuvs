@@ -535,16 +535,17 @@ struct segmented_topk_context {
   bool self_join;
   const int64_t k;
 
-  explicit segmented_topk_context(const std::vector<segment>& segments,
-                                  raft::device_vector_view<const id_t, int64_t> query_ids,
-                                  raft::device_vector_view<const id_t, int64_t> cand_ids,
-                                  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-                                  raft::device_vector_view<const float, int64_t> norms,
-                                  rmm::device_uvector<segment_dev>& d_segs,
-                                  const int64_t k,
-                                  rmm::device_async_resource_ref pinned_mr,
-                                  cuda::stream_ref h2d_stream,
-                                  std::optional<scoring_chunk> query_chunk = std::nullopt)
+  explicit segmented_topk_context(
+    const std::vector<segment>& segments,
+    raft::device_vector_view<const id_t, int64_t> query_ids,
+    raft::device_vector_view<const id_t, int64_t> cand_ids,
+    raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+    raft::device_vector_view<const float, int64_t> norms,
+    rmm::device_uvector<segment_dev>& d_segs,
+    const int64_t k,
+    std::optional<rmm::device_async_resource_ref> pinned_mr,
+    cuda::stream_ref h2d_stream,
+    std::optional<scoring_chunk> query_chunk = std::nullopt)
     : d_segs(d_segs),
       query_ids(query_ids),
       cand_ids(cand_ids),
@@ -592,11 +593,14 @@ struct segmented_topk_context {
       for (size_t i = 0; i < batched.order.size(); ++i) {
         h_segs[i] = to_device(segments[batched.order[i]]);
       }
-      rmm::device_uvector<segment_dev> h_segs_buffer{
-        h_segs.size(), h2d_stream, pinned_mr};
-      raft::copy(h_segs_buffer.data(), h_segs.data(), h_segs.size(), h2d_stream);
       d_segs.resize(h_segs.size(), h2d_stream);
-      raft::update_device(d_segs.data(), h_segs_buffer.data(), h_segs.size(), h2d_stream);
+      if (pinned_mr) {
+        rmm::device_uvector<segment_dev> h_segs_buffer{h_segs.size(), h2d_stream, *pinned_mr};
+        raft::copy(h_segs_buffer.data(), h_segs.data(), h_segs.size(), h2d_stream);
+        raft::update_device(d_segs.data(), h_segs_buffer.data(), h_segs.size(), h2d_stream);
+      } else {
+        raft::update_device(d_segs.data(), h_segs.data(), h_segs.size(), h2d_stream);
+      }
     }
   }
 };

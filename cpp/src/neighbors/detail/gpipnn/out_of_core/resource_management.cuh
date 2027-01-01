@@ -313,28 +313,32 @@ class pinned_pool_memory {
 };
 
 // Keep warmed memory with the RAFT handle. Each device has its own access configuration.
+enum class pinned_pool_kind { compute, staging };
+
 class pinned_pool_cache {
  public:
-  auto get() -> std::shared_ptr<pinned_pool_memory>
+  auto get(pinned_pool_kind kind) -> std::shared_ptr<pinned_pool_memory>
   {
     int device = 0;
     RAFT_CUDA_TRY(cudaGetDevice(&device));
     std::scoped_lock lock(mutex_);
-    auto& memory = pools_[device];
+    auto& memory = pools_[{device, kind}];
     if (!memory) { memory = std::make_shared<pinned_pool_memory>(); }
     return memory;
   }
 
  private:
   std::mutex mutex_;
-  std::map<int, std::shared_ptr<pinned_pool_memory>> pools_;
+  std::map<std::pair<int, pinned_pool_kind>, std::shared_ptr<pinned_pool_memory>> pools_;
 };
 
 // Independent admission control and reclamation over shared, cached pinned memory.
 class pinned_pool {
  public:
-  pinned_pool(std::ptrdiff_t max_resources_in_flight, raft::resources const& res)
-    : memory_{raft::resource::get_custom_resource<pinned_pool_cache>(res)->get()},
+  pinned_pool(std::ptrdiff_t max_resources_in_flight,
+              raft::resources const& res,
+              pinned_pool_kind kind = pinned_pool_kind::compute)
+    : memory_{raft::resource::get_custom_resource<pinned_pool_cache>(res)->get(kind)},
       reclaim_stream_{rmm::cuda_stream::flags::non_blocking},
       notifier_{std::make_shared<std::counting_semaphore<>>(
         validate_max_resources_in_flight(max_resources_in_flight))}

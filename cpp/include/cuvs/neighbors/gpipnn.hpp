@@ -11,6 +11,7 @@
 #include <cuvs/neighbors/common.hpp>
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
@@ -135,7 +136,7 @@ struct index_params : cuvs::neighbors::index_params {
   float dataset_max_abs = 0.0f;
   /** Seed for leader sampling and LSH hyperplane generation. */
   uint64_t seed = 137ULL;
-  /** Number of CPU threads reserved for copies between pageable and pinned host memory. */
+  /** Number of staging workers per direction for copies between pageable and pinned host memory. */
   uint32_t num_data_staging_threads = 2;
 };
 
@@ -233,6 +234,32 @@ void build_graph(raft::resources const& res,
                  const index_params& params,
                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
                  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+/**
+ * @brief Build from a row-major pageable host dataset.
+ *
+ * Round zero stages chunks independently. Later rounds upload the original dataset as a
+ * temporary device operand, so they require sufficient device memory for the full dataset.
+ */
+void build_graph_host(raft::resources const& res,
+                      const index_params& params,
+                      raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                      raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+void build_graph_host(raft::resources const& res,
+                      const index_params& params,
+                      raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                      raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+void build_graph_host(raft::resources const& res,
+                      const index_params& params,
+                      raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset,
+                      raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
+
+void build_graph_host(raft::resources const& res,
+                      const index_params& params,
+                      raft::host_matrix_view<const uint8_t, int64_t, raft::row_major> dataset,
+                      raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph);
 
 /**
  * @}

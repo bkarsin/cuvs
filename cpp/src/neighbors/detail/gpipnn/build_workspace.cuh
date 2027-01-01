@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -32,6 +33,47 @@
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 inline constexpr int64_t kDatasetChunks = 10;
+
+struct pageable_scoring_chunk {
+  std::unique_ptr<half[]> dataset;
+  std::unique_ptr<float[]> norms;
+  int64_t rows;
+};
+
+// The GPU worker owns the state of each preallocated raw upload buffer.
+template <typename DataT>
+struct raw_upload_slot {
+  raw_upload_slot(int64_t elements, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+    : data(elements, stream, mr)
+  {
+  }
+
+  [[nodiscard]] auto try_acquire() -> bool
+  {
+    if (state_ == state::in_use) { return false; }
+    if (state_ == state::casting) {
+      const auto status = cudaEventQuery(cast_done_.value());
+      if (status == cudaErrorNotReady) { return false; }
+      RAFT_CUDA_TRY(status);
+    }
+    state_ = state::in_use;
+    return true;
+  }
+
+  void record_cast_done(cuda::stream_ref stream)
+  {
+    RAFT_CUDA_TRY(cudaEventRecord(cast_done_.value(), stream.get()));
+    state_ = state::casting;
+  }
+
+  rmm::device_uvector<DataT> data;
+  cuda_event upload_done;
+
+ private:
+  enum class state { unused, in_use, casting };
+  state state_ = state::unused;
+  cuda_event cast_done_;
+};
 
 template <typename T>
 struct atomic_queue {
@@ -72,11 +114,12 @@ struct build_workspace {
       build_start{std::chrono::steady_clock::now()},
       n_rows{input.extent(0)},
       dim{input.extent(1)},
-      leaders(0,
-              raft::resource::get_cuda_stream(res),
-              raft::resource::get_workspace_resource_ref(res)),
+      leaders(
+        0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res)),
       pinned_comp_pool{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots), res},
-      pinned_staging_pool{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots), res},
+      pinned_staging_pool{static_cast<std::ptrdiff_t>(params.num_pinned_buffer_slots),
+                          res,
+                          pinned_pool_kind::staging},
       device_buffer{static_cast<std::ptrdiff_t>(params.num_gpu_buffer_slots), res},
       host_dataset{input}
   {
@@ -119,6 +162,14 @@ struct build_workspace {
     return {chunk * size + (chunk == 0 ? 0 : remainder), size + (chunk == 0 ? remainder : 0)};
   }
 
+  [[nodiscard]] auto try_acquire_upload_slot() -> raw_upload_slot<DataT>*
+  {
+    for (auto& slot : raw_upload_slots) {
+      if (slot.try_acquire()) { return &slot; }
+    }
+    return nullptr;
+  }
+
   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph;
   std::chrono::steady_clock::time_point build_start;
   const int64_t n_rows;
@@ -135,6 +186,11 @@ struct build_workspace {
     std::vector<std::optional<half_dataset_view>>(kDatasetChunks);
   std::vector<std::optional<norm_view>> norm_chunks =
     std::vector<std::optional<norm_view>>(kDatasetChunks);
+  std::vector<std::optional<pageable_scoring_chunk>> host_chunks =
+    std::vector<std::optional<pageable_scoring_chunk>>(kDatasetChunks);
+  std::optional<rmm::device_uvector<DataT>> packed_leaders;
+  std::optional<rmm::device_uvector<float>> packed_leader_peak;
+  std::vector<raw_upload_slot<DataT>> raw_upload_slots;
 
   // Call with dataset_mutex held once the backing is allocated. Consumers of the full views
   // run after the staging jobs on the same compute stream.
@@ -168,7 +224,17 @@ struct build_workspace {
   std::atomic<float> dataset_max_abs{0.0f};
   std::atomic<int64_t> pending_dataset_peaks{kDatasetChunks};
   gpu_buffer device_buffer;
-  std::exception_ptr setup_failure;  // Written by the GPU worker and read after the build drains.
+  void record_failure(std::exception_ptr error)
+  {
+    std::scoped_lock lock(failure_mutex);
+    if (!setup_failure) { setup_failure = std::move(error); }
+  }
+
+  [[nodiscard]] auto failure() -> std::exception_ptr
+  {
+    std::scoped_lock lock(failure_mutex);
+    return setup_failure;
+  }
 
   std::vector<runs> initial_runs;
   std::vector<round_config> round_configs;
@@ -180,6 +246,9 @@ struct build_workspace {
   const std::optional<device_dataset_view> device_dataset;
 
  private:
+  std::mutex failure_mutex;
+  std::exception_ptr setup_failure;
+
   void validate_shape() const
   {
     RAFT_EXPECTS(n_rows == graph.extent(0),

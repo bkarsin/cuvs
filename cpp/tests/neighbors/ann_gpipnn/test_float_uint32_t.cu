@@ -175,6 +175,40 @@ TEST(AnnGpipnnPartition, BuildsWithFewerRowsThanRound0Fanout)
   }
 }
 
+TEST(AnnGpipnnHostInput, BuildsWithOnePinnedSlot)
+{
+  if (!is_supported()) { GTEST_SKIP(); }
+  raft::resources res;
+  const auto stream      = raft::resource::get_cuda_stream(res);
+  constexpr int64_t rows = 401;
+  constexpr int64_t dim  = 32;
+  index_params params;
+  params.graph_degree            = 4;
+  params.max_leaf_size           = 32;
+  params.min_leaf_size           = 16;
+  params.num_pinned_buffer_slots = 1;
+
+  std::vector<float> input(rows * dim);
+  std::mt19937 rng(42);
+  for (int64_t i = 0; i < rows * dim; ++i) {
+    const float scale = i < rows * dim / 2 ? 1.0f : 65536.0f;
+    input[i]          = std::generate_canonical<float, 24>(rng) * scale;
+  }
+  auto graph = raft::make_device_matrix<uint32_t, int64_t>(res, rows, params.graph_degree);
+  build_graph_host(res,
+                   params,
+                   raft::make_host_matrix_view<const float, int64_t>(input.data(), rows, dim),
+                   graph.view());
+
+  std::vector<uint32_t> edges(graph.size());
+  raft::update_host(edges.data(), graph.data_handle(), edges.size(), stream);
+  raft::resource::sync_stream(res);
+  for (std::size_t i = 0; i < edges.size(); ++i) {
+    EXPECT_LT(edges[i], rows);
+    EXPECT_NE(edges[i], i / params.graph_degree);
+  }
+}
+
 /**
  * Undersized runs merge with their neighbours but never across a top-level bucket.
  *

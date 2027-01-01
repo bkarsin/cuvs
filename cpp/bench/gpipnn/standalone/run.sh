@@ -18,11 +18,13 @@ BIN="${GPIPNN_BUILD_DIR}/gpipnn_standalone"
 usage() {
   cat <<EOF
 usage: $0 --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]
+          [--dataset_type host|dev]
           [--k N] [--itopk N] [--min-recall R]
           [--num-workers N] [--num-data-staging-threads N]
           [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N]
           [--nsys] [--nsys-output PREFIX] [--gpu-metrics-frequency HZ]
 
+  --dataset_type host|dev      dataset location for builds (default: host)
   --num-workers N              CPU worker threads (default: 4)
   --num-data-staging-threads N  pageable/pinned host copy threads (default: 2)
   --num-pinned-buffer-slots N  concurrent pinned-host resource leases (default: 5)

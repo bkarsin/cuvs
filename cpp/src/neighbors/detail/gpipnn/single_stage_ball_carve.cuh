@@ -8,6 +8,7 @@
 #include "../cuda_event.hpp"
 #include "build_workspace.cuh"
 #include "common.cuh"
+#include "host_dataset_staging.cuh"
 #include "out_of_core/jobs_common.cuh"
 #include "partition.cuh"
 #include "segmented_topk.cuh"
@@ -46,7 +47,72 @@ namespace cuvs::neighbors::experimental::gpipnn::detail {
 
 using cuvs::neighbors::detail::cuda_event;
 
-class host_ball_accumulator;
+struct staged_carve_input {
+  staged_carve_input(raft::resources const& res,
+                     cuda::stream_ref metadata_stream,
+                     const ball_carve_round_context& carve,
+                     bool should_split,
+                     raft::device_vector_view<const id_t, int64_t> leaders,
+                     scoring_chunk queries,
+                     scoring_chunk candidates)
+    : members(queries.dataset.extent(0),
+              raft::resource::get_cuda_stream(res),
+              raft::resource::get_workspace_resource_ref(res)),
+      plan(1, metadata_stream, raft::resource::get_workspace_resource_ref(res)),
+      descriptors(0, metadata_stream, raft::resource::get_workspace_resource_ref(res)),
+      slot_count{should_split ? leaders.extent(0) : 1},
+      host_plan(std::make_unique<run_plan>(run_plan{.member_begin = 0,
+                                                    .member_count = queries.dataset.extent(0),
+                                                    .slot_begin   = 0,
+                                                    .slot_count   = slot_count,
+                                                    .is_split     = should_split,
+                                                    .seed         = 0}))
+  {
+    const auto stream = raft::resource::get_cuda_stream(res);
+    raft::linalg::map_offset(
+      res,
+      raft::make_device_vector_view<id_t, int64_t>(members.data(), members.size()),
+      raft::compose_op(raft::cast_op<id_t>{}, raft::add_const_op<int64_t>{queries.row_begin}));
+    raft::update_device(plan.data(), host_plan.get(), 1, metadata_stream);
+
+    if (should_split) {
+      const auto rows = static_cast<int64_t>(members.size());
+      const auto max_chunk =
+        std::min(max_query_chunk(l2_cache_bytes(), slot_count, queries.dataset.extent(1)), rows);
+      for (int64_t q = 0; q < rows; q += max_chunk) {
+        segments.push_back(segment{.query_begin = q,
+                                   .query_count = std::min(max_chunk, rows - q),
+                                   .cand_begin  = 0,
+                                   .cand_count  = slot_count});
+      }
+    }
+    scoring.emplace(
+      segments,
+      raft::make_device_vector_view<const id_t, int64_t>(members.data(), members.size()),
+      leaders,
+      candidates.dataset,
+      candidates.norms,
+      descriptors,
+      carve.get_config().fanout,
+      std::nullopt,
+      metadata_stream,
+      queries);
+
+    cuda_event ready;
+    RAFT_CUDA_TRY(cudaEventRecord(ready.value(), metadata_stream.get()));
+    RAFT_CUDA_TRY(cudaStreamWaitEvent(stream.get(), ready.value(), cudaEventWaitDefault));
+    plan.set_stream(stream);
+    descriptors.set_stream(stream);
+  }
+
+  rmm::device_uvector<id_t> members;
+  rmm::device_uvector<run_plan> plan;
+  rmm::device_uvector<segment_dev> descriptors;
+  int64_t slot_count;
+  std::unique_ptr<run_plan> host_plan;
+  std::vector<segment> segments;
+  std::optional<segmented_topk_context> scoring;
+};
 
 template <typename DataT>
 class stage_dev_ball_carve_round final : public gpu_job {
@@ -54,17 +120,23 @@ class stage_dev_ball_carve_round final : public gpu_job {
 
  public:
   stage_dev_ball_carve_round(compute_job_synchronizer& synchronizer,
-                            build_workspace<DataT>& workspace,
-                            const index_params& params,
-                            int64_t chunk,
-                            ball_carve_round_context&& carve_round,
-                            std::shared_ptr<host_ball_accumulator> output_acc)
+                             build_workspace<DataT>& workspace,
+                             const index_params& params,
+                             int64_t chunk,
+                             ball_carve_round_context&& carve_round,
+                             std::shared_ptr<host_ball_accumulator> output_acc,
+                             typename host_chunk_buffers<DataT>::input_handle transfer = {},
+                             host_chunk_buffers<DataT>* host_buffers              = nullptr,
+                             std::optional<cuda::stream_ref> upload_stream         = std::nullopt)
     : gpu_job{synchronizer},
       workspace_{workspace},
       params_{params},
       chunk_{chunk},
       carve_round_{std::move(carve_round)},
-      output_acc_{std::move(output_acc)}
+      output_acc_{std::move(output_acc)},
+      transfer_{std::move(transfer)},
+      host_buffers_{host_buffers},
+      upload_stream_{upload_stream}
   {
   }
 
@@ -74,9 +146,17 @@ class stage_dev_ball_carve_round final : public gpu_job {
   void execute_impl(raft::resources const& res,
                     cuda::stream_ref,
                     cuda::stream_ref d2h_copy_stream) override
-  try {
+  {
     auto& workspace         = workspace_;
     const auto [begin, size] = workspace.chunk_bounds(chunk_);
+    if (workspace.host_dataset) {
+      if (size == 0) {
+        host_ready_ = true;
+      } else {
+        stage_host_input(res, begin, size);
+      }
+      return;
+    }
     if constexpr (std::is_same_v<DataT, float>) {
       if (params_.metric == cuvs::distance::DistanceType::L2Expanded &&
           !(params_.dataset_max_abs > 0.0f) &&
@@ -115,9 +195,96 @@ class stage_dev_ball_carve_round final : public gpu_job {
       }
     }
     out_views_.emplace(scoring_chunk{dataset.value(), norms.value(), begin});
-  } catch (...) {
-    workspace_.setup_failure = std::current_exception();
-    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(raft::resource::get_cuda_stream(res).get()));
+  }
+
+  void stage_host_input(raft::resources const& res, int64_t begin, int64_t rows)
+  {
+    const auto stream = raft::resource::get_cuda_stream(res).get();
+    const auto upload = upload_stream_.value();
+    const auto mr     = raft::resource::get_workspace_resource_ref(res);
+    const auto dim    = workspace_.dim;
+    if (raw_ == nullptr) {
+      raw_ = workspace_.try_acquire_upload_slot();
+      if (raw_ == nullptr) { return; }
+      cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> range(
+        "gpipnn::stage_dev_ball_carve_round H2D");
+      raft::update_device(raw_->data.data(), transfer_->data(), rows * dim, upload);
+      RAFT_CUDA_TRY(cudaEventRecord(raw_->upload_done.value(), upload.get()));
+      return;
+    }
+
+    if (transfer_) {
+      const auto status = cudaEventQuery(raw_->upload_done.value());
+      if (status == cudaErrorNotReady) { return; }
+      RAFT_CUDA_TRY(status);
+      transfer_.reset();
+    }
+    write_back_ = host_buffers_->try_acquire_output();
+    if (!write_back_) { return; }
+    RAFT_CUDA_TRY(cudaStreamWaitEvent(stream, raw_->upload_done.value(), cudaEventWaitDefault));
+    cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> range(
+      "gpipnn::stage_dev_ball_carve_round cast and norms");
+    const auto leaders = static_cast<int64_t>(workspace_.leaders.size());
+    scoring_           = std::make_shared<host_chunk_scoring>(rows, leaders, dim, stream, mr);
+
+    std::optional<rmm::device_uvector<float>> peak;
+    const float* scale = nullptr;
+    if constexpr (std::is_same_v<DataT, float>) {
+      if (params_.metric == cuvs::distance::DistanceType::L2Expanded) {
+        peak.emplace(2, stream, mr);
+        auto* chunk_peak        = peak->data();
+        const auto* leader_peak = workspace_.packed_leader_peak->data();
+        finite_max_abs(res, raw_->data.data(), rows * dim, chunk_peak);
+        // Queries and candidates must use the same scale within this carve.
+        raft::linalg::map_offset(res,
+                                 raft::make_device_vector_view<float, int64_t>(chunk_peak + 1, 1),
+                                 peak_to_half_scale{chunk_peak, leader_peak});
+        scale = chunk_peak + 1;
+      }
+    }
+    cast_host_scoring(res, params_, raw_->data.data(), scoring_->dataset.data(), rows, dim, scale);
+    // Only the query cast uses this raw input. Later work reads the separate scoring buffers.
+    raw_->record_cast_done(cuda::stream_ref{stream});
+    raw_ = nullptr;
+    cast_host_scoring(res,
+                      params_,
+                      workspace_.packed_leaders->data(),
+                      scoring_->candidates.data(),
+                      leaders,
+                      dim,
+                      scale);
+    row_norms(scoring_->dataset.data(), rows, dim, scoring_->norms.data(), stream);
+    row_norms(scoring_->candidates.data(), leaders, dim, scoring_->candidate_norms.data(), stream);
+
+    out_views_.emplace(scoring_chunk{
+      raft::make_device_matrix_view<const half, int64_t>(scoring_->dataset.data(), rows, dim),
+      raft::make_device_vector_view<const float, int64_t>(scoring_->norms.data(), rows),
+      begin});
+    scoring_ready_.emplace();
+    RAFT_CUDA_TRY(cudaEventRecord(scoring_ready_->value(), stream));
+    host_ready_ = true;
+  }
+
+  auto prepare_carve(raft::resources const& res, cuda::stream_ref metadata_stream)
+    -> std::unique_ptr<staged_carve_input>
+  {
+    if (!out_views_ || out_views_->dataset.extent(0) == 0) { return {}; }
+    auto& ws         = workspace_;
+    const auto count = static_cast<int64_t>(ws.leaders.size());
+    const auto leaders =
+      raft::make_device_vector_view<const id_t, int64_t>(ws.leaders.data(), count);
+    std::scoped_lock lock(ws.dataset_mutex);
+    const auto candidates   = scoring_
+                                ? scoring_chunk{raft::make_device_matrix_view<const half, int64_t>(
+                                                scoring_->candidates.data(), count, ws.dim),
+                                              raft::make_device_vector_view<const float, int64_t>(
+                                                scoring_->candidate_norms.data(), count),
+                                              0}
+                                : scoring_chunk{ws.scoring_view(), ws.norms_view(), 0};
+    const auto& config      = carve_round_.get_config();
+    const bool should_split = ws.n_rows > config.split_above && count >= config.fanout;
+    return std::make_unique<staged_carve_input>(
+      res, metadata_stream, carve_round_, should_split, leaders, *out_views_, candidates);
   }
 
   void copy_chunk_peak(raft::resources const& res,
@@ -204,6 +371,14 @@ class stage_dev_ball_carve_round final : public gpu_job {
   int64_t chunk_;
   ball_carve_round_context carve_round_;
   std::shared_ptr<host_ball_accumulator> output_acc_;
+  typename host_chunk_buffers<DataT>::input_handle transfer_;
+  host_chunk_buffers<DataT>* host_buffers_;
+  typename host_chunk_buffers<DataT>::output_handle write_back_;
+  std::optional<cuda::stream_ref> upload_stream_;
+  raw_upload_slot<DataT>* raw_ = nullptr;
+  std::optional<cuda_event> scoring_ready_;
+  std::shared_ptr<host_chunk_scoring> scoring_;
+  bool host_ready_ = false;
   std::optional<scoring_chunk> out_views_;
   bool peak_submitted_                = false;
   const float* pending_peak_callback_ = nullptr;
@@ -217,19 +392,13 @@ class ball_carve_round final : public gpu_job {
   ball_carve_round(compute_job_synchronizer& synchronizer,
                    ball_carve_round_context&& carve_round,
                    std::shared_ptr<host_ball_accumulator> output_acc,
-                   raft::device_vector_view<const id_t, int64_t> leaders,
-                   scoring_chunk queries,
-                   raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-                   raft::device_vector_view<const float, int64_t> norms,
+                   std::unique_ptr<staged_carve_input> input,
                    gpu_buffer& device_buffer,
                    pinned_pool& pinned_comp_pool)
     : gpu_job{synchronizer},
       carve_round_{std::move(carve_round)},
       output_acc_{std::move(output_acc)},
-      leaders_{leaders},
-      queries_{queries},
-      dataset_{dataset},
-      norms_{norms},
+      input_{std::move(input)},
       device_buffer_{device_buffer},
       pinned_comp_pool_{pinned_comp_pool}
   {
@@ -239,111 +408,20 @@ class ball_carve_round final : public gpu_job {
 
  private:
   void execute_impl(raft::resources const& compute_res,
-                    cuda::stream_ref h2d_copy_stream,
+                    cuda::stream_ref,
                     cuda::stream_ref d2h_copy_stream) override
   {
+    if (!input_) { return; }
     auto compute_stream = raft::resource::get_cuda_stream(compute_res);
-    const auto& config  = carve_round_.get_config();
-    const auto& leaves  = std::visit(
-      [](const auto& leaves) -> const run_layout& { return leaves; }, carve_round_.leaves);
-    const int64_t n_runs = leaves.count(); // TODO(sdickman): further specialize to a single leaf
-    const int64_t n_rows = leaves.total();
-    const auto fanout    = config.fanout;
+    const auto fanout      = carve_round_.get_config().fanout;
+    const auto n_rows      = static_cast<int64_t>(input_->members.size());
+    const auto total_slots = input_->slot_count;
+    const int64_t n_runs   = 1;
+    const auto* members    = input_->members.data();
 
-    if (n_runs == 0 || n_rows == 0) {
-      // No GPU work to record; the executor will enqueue an empty finalizer.
-      return;
-    }
-
-    auto& gpu_buffer_slot = device_buffer_.get_slot(h2d_copy_stream);
-    auto pool_mr          = gpu_buffer_slot.get();
-
-    // Allocate scratch in slot order for host copies and round-zero membership.
-    rmm::device_uvector<id_t> d_members{0, h2d_copy_stream, pool_mr};
-
-    const bool initialize_members = std::holds_alternative<initial_run>(carve_round_.leaves);
-    auto* gpu_leaves              = std::get_if<runs>(&carve_round_.leaves);
-    if (initialize_members) {
-      d_members.resize(n_rows, h2d_copy_stream);
-    } else if (gpu_leaves != nullptr) {
-      gpu_leaves->members.set_stream(compute_stream);
-    } else {
-      const auto& h_members = std::get<staged_runs>(carve_round_.leaves).h_members;
-      d_members.resize(h_members.size(), h2d_copy_stream);
-      raft::update_device(d_members.data(), h_members.data(), h_members.size(), h2d_copy_stream);
-    }
-    const id_t* members = gpu_leaves != nullptr ? gpu_leaves->members.data() : d_members.data();
-
-    // Every query range uses the same leaders and writes into the same slots. If the dataset
-    // passes through, all ranges instead go to the single output slot.
-    const int64_t n_leaders = leaders_.extent(0);
-    const bool should_split = dataset_.extent(0) > config.split_above && n_leaders >= fanout;
-    const int64_t total_slots = should_split ? n_leaders : 1;
-    RAFT_EXPECTS(total_slots < static_cast<int64_t>(kInvalidId),
-                 "gpipnn: partition produced too many buckets to address with a 32-bit id");
-
-    std::vector<run_plan> h_plan(static_cast<std::size_t>(n_runs));
-    for (int64_t r = 0; r < n_runs; ++r) {
-      h_plan[r] = run_plan{.member_begin = leaves.h_offsets[r],
-                           .member_count = leaves.size_of(r),
-                           .slot_begin   = 0,
-                           .slot_count   = total_slots,
-                           .is_split     = should_split,
-                           .seed         = 0};
-    }
-
-    auto pinned_mr = out_pinned_resource_.emplace(pinned_comp_pool_.resource()).get();
-
-    rmm::device_uvector<run_plan> run_plan_buffer{
-      static_cast<std::size_t>(n_runs), h2d_copy_stream, pinned_mr};
-    raft::copy(run_plan_buffer.data(), h_plan.data(), h_plan.size(), h2d_copy_stream);
-    rmm::device_uvector<run_plan> d_plan{static_cast<size_t>(n_runs), h2d_copy_stream, pool_mr};
-    raft::update_device(d_plan.data(), run_plan_buffer.data(), n_runs, h2d_copy_stream);
-
-    // Chunk the queries so no segment's working set overruns the L2 cache budget.
-    const int64_t budget = l2_cache_bytes();
-    const int64_t dim    = dataset_.extent(1);
-    std::vector<segment> segments;
-    for (int64_t r = 0; r < n_runs; ++r) {
-      const auto& p = h_plan[r];
-      if (!p.is_split) { continue; }
-      const int64_t max_chunk =
-        std::min(max_query_chunk(budget, p.slot_count, dim), p.member_count);
-      for (int64_t q = 0; q < p.member_count; q += max_chunk) {
-        segments.push_back(segment{.query_begin = p.member_begin + q,
-                                   .query_count = std::min(max_chunk, p.member_count - q),
-                                   .cand_begin  = p.slot_begin,
-                                   .cand_count  = p.slot_count});
-      }
-    }
-
-    auto query_ids = raft::make_device_vector_view<const id_t, int64_t>(members, n_rows);
-    rmm::device_uvector<segment_dev> d_segs(0, h2d_copy_stream, pool_mr);
-    segmented_topk_context ctx{segments,
-                               query_ids,
-                               leaders_,
-                               dataset_,
-                               norms_,
-                               d_segs,
-                               fanout,
-                               pinned_mr,
-                               h2d_copy_stream,
-                               queries_};
-
-    // ********** COMPLETE H2D SETUP ********** //
-    cuda_event h2d_copy_event;
-    RAFT_CUDA_TRY(cudaEventRecord(h2d_copy_event.value(), h2d_copy_stream.get()));
-    RAFT_CUDA_TRY(
-      cudaStreamWaitEvent(compute_stream.get(), h2d_copy_event.value(), cudaEventWaitDefault));
-    // **************************************** //
-
-    d_members.set_stream(compute_stream);
-    if (initialize_members) {
-      raft::linalg::map_offset(
-        compute_res,
-        raft::make_device_vector_view<id_t, int64_t>(d_members.data(), n_rows),
-        raft::compose_op(raft::cast_op<id_t>{}, raft::add_const_op<int64_t>{queries_.row_begin}));
-    }
+    auto& gpu_buffer_slot = device_buffer_.get_slot(compute_stream);
+    const auto pool_mr    = gpu_buffer_slot.get();
+    const auto pinned_mr  = out_pinned_resource_.emplace(pinned_comp_pool_.resource()).get();
 
     // Selection results are indexed by the query's position in `in.members`, so rows belonging to
     // pass-through runs are never written and never read. Only the assigned slot matters, so no
@@ -356,9 +434,9 @@ class ball_carve_round final : public gpu_job {
       rmm::device_uvector<id_t> sel_ids(n_total, compute_stream, pool_mr);
       rmm::device_uvector<id_t> sel_slots(n_total, compute_stream, pool_mr);
 
-      segmented_topk(std::move(ctx),
+      segmented_topk(std::move(*input_->scoring),
                      compute_res,
-                     segments,
+                     input_->segments,
                      fanout,
                      false,
                      raft::make_device_matrix_view<id_t, int64_t>(sel_ids.data(), n_rows, fanout),
@@ -387,19 +465,12 @@ class ball_carve_round final : public gpu_job {
                           128,
                           emit_pairs_kernel,
                           members,
-                          d_plan.data(),
+                          input_->plan.data(),
                           sel_slots.data(),
                           n_runs,
                           fanout,
                           keys.data(),
                           vals.data());
-    }
-
-    if (gpu_leaves != nullptr) {
-      // The returned buffers are destroyed here on the GPU worker. Members are freed in
-      // compute-stream order; the unused device offsets keep their original stream.
-      (void)gpu_leaves->members.release();
-      (void)gpu_leaves->offsets.release();
     }
 
     // TODO(sdickman): optimize for the n_valid = 0 case. This regresses from the original version
@@ -425,9 +496,6 @@ class ball_carve_round final : public gpu_job {
     RAFT_CUDA_TRY(
       cudaStreamWaitEvent(d2h_copy_stream.get(), compute_event.value(), cudaEventWaitDefault));
 
-    // Ensure we deallocate after data consumption
-    d_plan.set_stream(compute_stream);
-    d_segs.set_stream(compute_stream);
     // **************************************** //
 
     auto& slot_begin = out_slot_begin_.emplace(
@@ -448,10 +516,7 @@ class ball_carve_round final : public gpu_job {
 
   ball_carve_round_context carve_round_;
   std::shared_ptr<host_ball_accumulator> output_acc_;  // Transferred to the CPU finalizer.
-  raft::device_vector_view<const id_t, int64_t> leaders_;
-  scoring_chunk queries_;
-  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset_;
-  raft::device_vector_view<const float, int64_t> norms_;
+  std::unique_ptr<staged_carve_input> input_;
   gpu_buffer& device_buffer_;
   pinned_pool& pinned_comp_pool_;
 

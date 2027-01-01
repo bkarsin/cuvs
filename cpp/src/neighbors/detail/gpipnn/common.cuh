@@ -212,7 +212,7 @@ inline void finite_max_abs(raft::resources const& res, const float* data, int64_
  * two makes the fp32 accumulation scale exactly, so data already inside the band is left
  * bit-for-bit as it was.
  */
-inline auto half_cast_scale(float max_abs) -> float
+__host__ __device__ inline auto half_cast_scale(float max_abs) -> float
 {
   // Past the upper edge `__float2half` returns infinity rather than saturating, and the expanded
   // distance then evaluates to `inf - inf`. Below the lower edge the largest values sit close
@@ -223,10 +223,10 @@ inline auto half_cast_scale(float max_abs) -> float
   if (!(max_abs > 0.0f) || (max_abs >= kLo && max_abs <= kHi)) { return 1.0f; }
 
   int exp = 0;
-  std::frexp(max_abs, &exp);  // max_abs lies in [2^(exp-1), 2^exp)
+  frexpf(max_abs, &exp);  // max_abs lies in [2^(exp-1), 2^exp)
   // Puts max_abs in (2^14, 2^15]. The clamp keeps the factor itself representable when the whole
   // dataset sits near the bottom of fp32, where the unclamped exponent would overflow to inf.
-  return std::ldexp(1.0f, std::min(15 - exp, 127));
+  return ldexpf(1.0f, 15 - exp < 127 ? 15 - exp : 127);
 }
 
 /**
@@ -245,10 +245,11 @@ template <typename T>
 struct half_cast_op {
   float scale     = 1.0f;
   int* overflowed = nullptr;
+  const float* device_scale = nullptr;
 
   __device__ auto operator()(T x) const -> half
   {
-    const float v = static_cast<float>(x) * scale;
+    const float v = static_cast<float>(x) * (device_scale ? *device_scale : scale);
     const half h  = __float2half(v);
     if (overflowed != nullptr && isfinite(v) && !isfinite(__half2float(h))) {
       atomicOr(overflowed, 1);
@@ -262,12 +263,13 @@ void cast_to_half(raft::resources const& res,
                   const T* src,
                   half* dst,
                   int64_t n,
-                  float scale     = 1.0f,
-                  int* overflowed = nullptr)
+                  float scale               = 1.0f,
+                  int* overflowed           = nullptr,
+                  const float* device_scale = nullptr)
 {
   raft::linalg::map(res,
                     raft::make_device_vector_view<half, int64_t>(dst, n),
-                    half_cast_op<T>{scale, overflowed},
+                    half_cast_op<T>{scale, overflowed, device_scale},
                     raft::make_device_vector_view<const T, int64_t>(src, n));
 }
 

@@ -10,6 +10,7 @@
 #include "build_jobs.cuh"
 #include "build_workspace.cuh"
 #include "common.cuh"
+#include "host_dataset_staging.cuh"
 #include "out_of_core/jobs_common.cuh"
 #include "out_of_core/resource_management.cuh"
 #include "out_of_core/workers.cuh"
@@ -39,6 +40,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <list>
 #include <memory>
@@ -64,11 +66,13 @@ class build_executor : public build_job_visitor {
     : res_{res},
       params_{params},
       h2d_stream_{rmm::cuda_stream::flags::non_blocking},
+      dataset_upload_stream_{rmm::cuda_stream::flags::non_blocking},
       d2h_stream_{rmm::cuda_stream::flags::non_blocking},
       host_callback_stream_{rmm::cuda_stream::flags::non_blocking}
   {
 #ifdef NVTX_ENABLED
-    nvtxNameCudaStreamA(h2d_stream_.value(), "gpipnn H2D");
+    nvtxNameCudaStreamA(h2d_stream_.value(), "gpipnn carve metadata H2D");
+    nvtxNameCudaStreamA(dataset_upload_stream_.value(), "gpipnn dataset H2D");
     nvtxNameCudaStreamA(d2h_stream_.value(), "gpipnn D2H");
     nvtxNameCudaStreamA(host_callback_stream_.value(), "gpipnn host callbacks");
 #endif
@@ -78,18 +82,15 @@ class build_executor : public build_job_visitor {
     RAFT_EXPECTS(num_data_staging_threads > 0, "num_data_staging_threads must be at least 1");
     cpu_threads_.reserve(num_workers);
     data_staging_threads_.reserve(num_data_staging_threads);
+    write_back_threads_.reserve(num_data_staging_threads);
     int device = 0;
     RAFT_CUDA_TRY(cudaGetDevice(&device));
 
     try {
       for (std::size_t worker_id = 0; worker_id < num_workers; ++worker_id) {
-        cpu_threads_.emplace_back(
-          [this, worker_id] { cpu_worker{cpu_queue_, worker_id}.run_worker(*this); });
-      }
-      for (std::size_t worker_id = 0; worker_id < num_data_staging_threads; ++worker_id) {
-        data_staging_threads_.emplace_back([this, worker_id] {
-          data_staging_worker<DataT>{data_staging_queue_, worker_id, "Data Staging Worker"}
-            .run_worker(*this);
+        cpu_threads_.emplace_back([this, worker_id, device] {
+          RAFT_CUDA_TRY(cudaSetDevice(device));
+          cpu_worker{cpu_queue_, worker_id}.run_worker(*this);
         });
       }
       gpu_thread_ = std::thread{[this, device] {
@@ -123,6 +124,10 @@ class build_executor : public build_job_visitor {
   }
 
   void visit(stage_dev_ball_carve_round<DataT>& job);
+  void visit(stage_host_ball_carve_round<DataT>& job);
+  void visit(dataset_write_back<DataT>& job);
+  void visit(store_host_dataset_chunk<DataT>& job);
+  void visit(stage_host_completion<DataT>& job);
   void visit(ball_carve_round& job) override;
   void visit(ball_gather_finalize& job) override;
 
@@ -133,6 +138,27 @@ class build_executor : public build_job_visitor {
   void build_pipnn(dataset_view dataset,
                   raft::device_matrix_view<id_t, int64_t, raft::row_major> graph);
 
+  void finish_round_zero(std::shared_ptr<host_ball_accumulator> accumulator);
+  void enqueue_completion(std::shared_ptr<host_ball_accumulator> accumulator);
+
+  void start_staging_workers()
+  {
+    int device = 0;
+    RAFT_CUDA_TRY(cudaGetDevice(&device));
+    for (std::size_t id = 0; id < params_.num_data_staging_threads; ++id) {
+      data_staging_threads_.emplace_back([this, device, id] {
+        RAFT_CUDA_TRY(cudaSetDevice(device));
+        data_staging_worker<DataT>{data_staging_queue_, id, "Upload Staging Worker"}.run_worker(
+          *this);
+      });
+      write_back_threads_.emplace_back([this, device, id] {
+        RAFT_CUDA_TRY(cudaSetDevice(device));
+        data_staging_worker<DataT>{write_back_queue_, id, "Write-back Staging Worker"}.run_worker(
+          *this);
+      });
+    }
+  }
+
   void stop_workers() noexcept
   {
     gpu_queue_.close();
@@ -142,8 +168,12 @@ class build_executor : public build_job_visitor {
       RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(host_callback_stream_.value()));
     }
     data_staging_queue_.close();
+    write_back_queue_.close();
     for (auto& thread : data_staging_threads_) {
       if (thread.joinable()) { thread.join(); }
+    }
+    for (auto& thread : write_back_threads_) {
+      thread.join();
     }
     cpu_queue_.close();
     for (auto& thread : cpu_threads_) {
@@ -152,30 +182,46 @@ class build_executor : public build_job_visitor {
   }
 
   void execute(cpu_job& job)
-  {
+  try {
+    if (build_workspace_->failure()) { return; }
     job.execute_impl();
-    job.accept(*this);
+    if (!build_workspace_->failure()) { job.accept(*this); }
+  } catch (...) {
+    build_workspace_->record_failure(std::current_exception());
   }
 
   void execute(data_staging_job<DataT>& job)
-  {
+  try {
+    if (build_workspace_->failure()) { return; }
     job.execute_impl();
-    job.accept(*this);
+    if (!build_workspace_->failure()) { job.accept_staging(*this); }
+  } catch (...) {
+    build_workspace_->record_failure(std::current_exception());
   }
 
   void execute(std::unique_ptr<gpu_job>& job)
-  {
-    if (build_workspace_->setup_failure) { return; }
-    job->execute_impl(
-      res_, cuda::stream_ref{h2d_stream_.value()}, cuda::stream_ref{d2h_stream_.value()});
-    job->accept(*this);
-    if (std::exchange(job->requeue_requested_, false)) {
-      try {
-        gpu_queue_.push_job(std::move(job));
-      } catch (...) {
-        build_workspace_->setup_failure = std::current_exception();
+  try {
+    if (!build_workspace_->failure()) {
+      job->execute_impl(
+        res_, cuda::stream_ref{h2d_stream_.value()}, cuda::stream_ref{d2h_stream_.value()});
+      if (!build_workspace_->failure()) {
+        job->accept(*this);
+        if (std::exchange(job->requeue_requested_, false)) { gpu_queue_.push_job(std::move(job)); }
+        return;
       }
     }
+    sync_gpu_work();
+  } catch (...) {
+    build_workspace_->record_failure(std::current_exception());
+    sync_gpu_work();
+  }
+
+  void sync_gpu_work() noexcept
+  {
+    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(dataset_upload_stream_.value()));
+    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(h2d_stream_.value()));
+    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(raft::resource::get_cuda_stream(res_).get()));
+    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(d2h_stream_.value()));
   }
 
   raft::resources const& res_;
@@ -183,12 +229,15 @@ class build_executor : public build_job_visitor {
   compute_job_synchronizer job_synchronizer_;
   cpu_work_queue cpu_queue_;
   data_staging_work_queue<DataT> data_staging_queue_;
+  data_staging_work_queue<DataT> write_back_queue_;
   gpu_work_queue gpu_queue_;
   rmm::cuda_stream h2d_stream_;
+  rmm::cuda_stream dataset_upload_stream_;
   rmm::cuda_stream d2h_stream_;
   rmm::cuda_stream host_callback_stream_;
   std::vector<std::thread> cpu_threads_;
   std::vector<std::thread> data_staging_threads_;
+  std::vector<std::thread> write_back_threads_;
   std::thread gpu_thread_;
 
   // Setup populates the workspace; later jobs borrow it until the build drains.
@@ -199,9 +248,6 @@ template <typename DataT>
 void build_executor<DataT>::build_pipnn(dataset_view dataset,
                                        raft::device_matrix_view<id_t, int64_t, raft::row_major> graph)
 {
-  const auto* device_dataset =
-    std::get_if<raft::device_matrix_view<const DataT, int64_t, raft::row_major>>(&dataset);
-  RAFT_EXPECTS(device_dataset != nullptr, "gpipnn: building from a host dataset is not implemented");
   static_assert(std::is_same_v<DataT, float> || std::is_same_v<DataT, half> ||
                   std::is_same_v<DataT, int8_t> || std::is_same_v<DataT, uint8_t>,
                 "gpipnn: only float, half, int8 and uint8 datasets are supported");
@@ -209,17 +255,21 @@ void build_executor<DataT>::build_pipnn(dataset_view dataset,
   const auto arch_problem = gpipnn_arch_problem();
   RAFT_EXPECTS(arch_problem.empty(), "%s", arch_problem.c_str());
 
-  const auto n_rows = device_dataset->extent(0);
-  const auto dim    = device_dataset->extent(1);
+  const auto n_rows = std::visit([](const auto& input) { return input.extent(0); }, dataset);
+  const auto dim    = std::visit([](const auto& input) { return input.extent(1); }, dataset);
   check_params(params_, n_rows, dim, graph);
 
   const auto stream = raft::resource::get_cuda_stream(res_).get();
   // Keep the leader plan alive through the setup synchronization, including on failure.
   run_plan plan{};
+  std::optional<host_chunk_buffers<DataT>> host_buffers;
 
   try {
-    build_workspace_ =
-      std::make_unique<build_workspace<DataT>>(res_, params_, *device_dataset, graph);
+    build_workspace_ = std::visit(
+      [&](const auto& input) {
+        return std::make_unique<build_workspace<DataT>>(res_, params_, input, graph);
+      },
+      dataset);
     auto& workspace = *build_workspace_;
     const auto mr   = raft::resource::get_workspace_resource_ref(res_);
     auto& leaders   = workspace.leaders;
@@ -273,7 +323,46 @@ void build_executor<DataT>::build_pipnn(dataset_view dataset,
 
     auto ball_acc = std::make_shared<host_ball_accumulator>(leaders.size());
     ball_acc->add_reference(kDatasetChunks);
+    if (workspace.host_dataset) {
+      std::vector<id_t> sampled(n_leaders);
+      raft::update_host(sampled.data(), leaders.data(), n_leaders, stream);
+      raft::resource::sync_stream(res_);
+      std::vector<DataT> packed(n_leaders * dim);
+      const auto* input = workspace.host_dataset->data_handle();
+      for (int64_t i = 0; i < n_leaders; ++i) {
+        std::memcpy(
+          packed.data() + i * dim, input + int64_t{sampled[i]} * dim, dim * sizeof(DataT));
+      }
+      workspace.packed_leaders.emplace(packed.size(), stream, mr);
+      raft::update_device(workspace.packed_leaders->data(), packed.data(), packed.size(), stream);
+      raft::linalg::map_offset(
+        res_,
+        raft::make_device_vector_view<id_t, int64_t>(leaders.data(), n_leaders),
+        raft::cast_op<id_t>{});
+      if constexpr (std::is_same_v<DataT, float>) {
+        if (params_.metric == cuvs::distance::DistanceType::L2Expanded) {
+          workspace.packed_leader_peak.emplace(1, stream, mr);
+          finite_max_abs(res_,
+                         workspace.packed_leaders->data(),
+                         packed.size(),
+                         workspace.packed_leader_peak->data());
+        }
+      }
+      raft::resource::sync_stream(res_);
+      const auto chunks_with_rows = n_rows < kDatasetChunks ? 1 : kDatasetChunks;
+      const auto slots = std::min<int64_t>(params_.num_pinned_buffer_slots, chunks_with_rows);
+      const auto max_chunk_rows = workspace.chunk_bounds(0).second;
+      workspace.raw_upload_slots.reserve(slots);
+      // Keep raw buffers allocated through round zero so uploads never borrow memory from D2H.
+      for (int64_t i = 0; i < slots; ++i) {
+        workspace.raw_upload_slots.emplace_back(max_chunk_rows * dim, cuda::stream_ref{stream}, mr);
+      }
+      host_buffers.emplace(
+        workspace.pinned_staging_pool, slots, max_chunk_rows, dim, cuda::stream_ref{stream});
+      start_staging_workers();
+    }
     std::list<std::unique_ptr<gpu_job>> staging_jobs;
+    std::list<std::unique_ptr<data_staging_job<DataT>>> host_staging_jobs;
     for (int64_t chunk_idx = 0; chunk_idx < kDatasetChunks; ++chunk_idx) {
       initial_run chunk;
       chunk.h_offsets = {0, workspace.chunk_bounds(chunk_idx).second};
@@ -283,25 +372,61 @@ void build_executor<DataT>::build_pipnn(dataset_view dataset,
                                          .round          = 0,
                                          .round_configs  = workspace.round_configs,
                                          .default_config = workspace.default_round_config};
-      staging_jobs.push_back(std::make_unique<stage_dev_ball_carve_round<DataT>>(
-        job_synchronizer_, workspace, params_, chunk_idx, std::move(init_ball), ball_acc));
+      if (workspace.host_dataset) {
+        if (workspace.chunk_bounds(chunk_idx).second > 0) { ball_acc->add_reference(1); }
+        host_staging_jobs.push_back(
+          std::make_unique<stage_host_ball_carve_round<DataT>>(job_synchronizer_,
+                                                               workspace,
+                                                               chunk_idx,
+                                                               std::move(init_ball),
+                                                               ball_acc,
+                                                               host_buffers.value()));
+      } else {
+        staging_jobs.push_back(std::make_unique<stage_dev_ball_carve_round<DataT>>(
+          job_synchronizer_, workspace, params_, chunk_idx, std::move(init_ball), ball_acc));
+      }
     }
-    // Publish the staging batch together. Every carve compares its chunk to global leaders,
-    // so it must follow all stages on the GPU worker's compute stream.
     raft::resource::sync_stream(res_);
-    gpu_queue_.push_jobs(std::move(staging_jobs));
+    if (workspace.host_dataset) {
+      data_staging_queue_.push_jobs(std::move(host_staging_jobs));
+    } else {
+      // Device carves compare against global leader rows staged on the compute stream.
+      gpu_queue_.push_jobs(std::move(staging_jobs));
+    }
     job_synchronizer_.synchronize();
-    if (workspace.setup_failure) { std::rethrow_exception(workspace.setup_failure); }
+    if (auto error = workspace.failure()) { std::rethrow_exception(error); }
   } catch (...) {
     // Failed setup or submission may have left GPU work or queued jobs borrowing the workspace.
     job_synchronizer_.synchronize();
-    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(d2h_stream_.value()));
+    sync_gpu_work();
     RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(host_callback_stream_.value()));
-    RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(stream));
+    host_buffers.reset();
     build_workspace_.reset();
     throw;
   }
+  host_buffers.reset();
   build_workspace_.reset();
+}
+
+template <typename DataT>
+void stage_host_ball_carve_round<DataT>::accept_staging(build_executor<DataT>& executor)
+{
+  executor.visit(*this);
+}
+
+template <typename DataT>
+void build_executor<DataT>::visit(stage_host_ball_carve_round<DataT>& job)
+{
+  gpu_queue_.push_job(std::make_unique<stage_dev_ball_carve_round<DataT>>(
+    job.synchronizer_,
+    job.workspace_,
+    params_,
+    job.chunk_,
+    std::move(job.carve_),
+    std::move(job.accumulator_),
+    std::move(job.transfer_),
+    &job.buffers_,
+    cuda::stream_ref{dataset_upload_stream_.value()}));
 }
 
 template <typename DataT>
@@ -312,10 +437,14 @@ void stage_dev_ball_carve_round<DataT>::accept(build_job_visitor& executor)
 
 template <typename DataT>
 void build_executor<DataT>::visit(stage_dev_ball_carve_round<DataT>& job)
-try {
+{
   auto& workspace = job.workspace_;
-  if (!job.out_views_) {
-    if (workspace.setup_failure) { return; }
+  if (workspace.host_dataset && !job.host_ready_) {
+    job.requeue_requested_ = true;
+    std::this_thread::yield();
+    return;
+  }
+  if (!workspace.host_dataset && !job.out_views_) {
     if (const auto* slot = std::exchange(job.pending_peak_callback_, nullptr)) {
       struct peak_callback_state {
         build_workspace<DataT>& workspace;
@@ -352,21 +481,72 @@ try {
     return;
   }
 
-  const auto leaders = raft::make_device_vector_view<const id_t, int64_t>(
-    workspace.leaders.data(), static_cast<int64_t>(workspace.leaders.size()));
-  std::scoped_lock lock(workspace.dataset_mutex);
-  gpu_queue_.push_job(std::make_unique<ball_carve_round>(job.synchronizer_,
-                                                        std::move(job.carve_round_),
-                                                        std::move(job.output_acc_),
-                                                        leaders,
-                                                        *job.out_views_,
-                                                        workspace.scoring_view(),
-                                                        workspace.norms_view(),
-                                                        workspace.device_buffer,
-                                                        workspace.pinned_comp_pool));
-} catch (...) {
-  job.workspace_.setup_failure = std::current_exception();
-  RAFT_CUDA_TRY_NO_THROW(cudaStreamSynchronize(raft::resource::get_cuda_stream(res_).get()));
+  auto prepared = job.prepare_carve(res_, cuda::stream_ref{h2d_stream_.value()});
+  std::list<std::unique_ptr<gpu_job>> jobs;
+  jobs.push_back(std::make_unique<ball_carve_round>(job.synchronizer_,
+                                                    std::move(job.carve_round_),
+                                                    job.output_acc_,
+                                                    std::move(prepared),
+                                                    workspace.device_buffer,
+                                                    workspace.pinned_comp_pool));
+  if (job.scoring_) {
+    jobs.push_back(std::make_unique<dataset_write_back<DataT>>(job.synchronizer_,
+                                                               workspace,
+                                                               job.chunk_,
+                                                               std::move(job.scoring_),
+                                                               std::move(job.write_back_),
+                                                               std::move(*job.scoring_ready_),
+                                                               std::move(job.output_acc_)));
+  }
+  gpu_queue_.push_jobs(std::move(jobs));
+}
+
+template <typename DataT>
+void dataset_write_back<DataT>::accept(build_job_visitor& executor)
+{
+  dynamic_cast<build_executor<DataT>&>(executor).visit(*this);
+}
+
+template <typename DataT>
+void build_executor<DataT>::visit(dataset_write_back<DataT>& job)
+{
+  RAFT_CUDA_TRY(
+    cudaStreamWaitEvent(host_callback_stream_.value(), job.copied_.value(), cudaEventWaitDefault));
+  struct callback_state {
+    data_staging_work_queue<DataT>& queue;
+    std::list<std::unique_ptr<data_staging_job<DataT>>> jobs;
+  };
+  auto state = std::make_unique<callback_state>(callback_state{write_back_queue_, {}});
+  state->jobs.emplace_back();
+  state->jobs.front() =
+    std::make_unique<store_host_dataset_chunk<DataT>>(job.synchronizer_,
+                                                      job.workspace_,
+                                                      job.chunk_,
+                                                      std::move(job.transfer_),
+                                                      std::move(job.accumulator_));
+  auto enqueue_store = [](void* data) noexcept {
+    auto state = std::unique_ptr<callback_state>{static_cast<callback_state*>(data)};
+    state->queue.push_jobs(std::move(state->jobs));
+  };
+  auto* data        = state.release();
+  const auto status = cudaLaunchHostFunc(host_callback_stream_.value(), enqueue_store, data);
+  if (status != cudaSuccess) {
+    RAFT_CUDA_TRY_NO_THROW(cudaEventSynchronize(job.copied_.value()));
+    state.reset(data);
+    RAFT_CUDA_TRY(status);
+  }
+}
+
+template <typename DataT>
+void store_host_dataset_chunk<DataT>::accept_staging(build_executor<DataT>& executor)
+{
+  executor.visit(*this);
+}
+
+template <typename DataT>
+void build_executor<DataT>::visit(store_host_dataset_chunk<DataT>& job)
+{
+  finish_round_zero(std::move(job.accumulator_));
 }
 
 inline void ball_carve_round::accept(build_job_visitor& executor)
@@ -393,10 +573,11 @@ void build_executor<DataT>::visit(ball_carve_round& job)
     cpu_work_queue& queue;
     std::unique_ptr<cpu_job> job;
     // Retain the pageable copy source until the stream dependency has completed.
-    std::vector<id_t> host_members;
+    std::unique_ptr<run_plan> host_plan;
+    std::vector<segment_dev> host_segments;
   };
-  auto callback_state = std::make_unique<host_callback_state>(
-    host_callback_state{.queue = cpu_queue_, .job = nullptr, .host_members = {}});
+  auto callback_state =
+    std::make_unique<host_callback_state>(host_callback_state{cpu_queue_, nullptr, {}, {}});
   // Register the child before the GPU job can be destroyed, keeping the build's
   // synchronizer nonzero even while the callback is waiting for the copy.
   callback_state->job = std::make_unique<ball_gather_finalize>(
@@ -405,10 +586,8 @@ void build_executor<DataT>::visit(ball_carve_round& job)
     std::move(*job.out_pinned_resource_),
     std::move(*job.out_host_values_),
     std::move(*job.out_slot_begin_));
-  if (auto* leaves = std::get_if<staged_runs>(&job.carve_round_.leaves)) {
-    // Move the data so it can be freed once it has been fully processed.
-    callback_state->host_members = std::move(leaves->h_members);
-  }
+  callback_state->host_plan     = std::move(job.input_->host_plan);
+  callback_state->host_segments = std::move(job.input_->scoring->h_segs);
 
   auto stage_ball_carve_finalize = [](void* data) noexcept {
     cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> callback_range(
@@ -437,20 +616,46 @@ inline void ball_gather_finalize::accept(build_job_visitor& executor)
 template <typename DataT>
 void build_executor<DataT>::visit(ball_gather_finalize& job)
 {
-  const auto remaining = job.output_acc_->release();
-  if (remaining != 0) { return; }
+  finish_round_zero(std::move(job.output_acc_));
+}
 
-  log_message("Accumulator complete!");
+template <typename DataT>
+void build_executor<DataT>::finish_round_zero(std::shared_ptr<host_ball_accumulator> accumulator)
+{
+  if (accumulator->release() != 0) { return; }
+  auto& workspace = *build_workspace_;
+  if (workspace.host_dataset) {
+    gpu_queue_.push_job(std::make_unique<stage_host_completion<DataT>>(
+      job_synchronizer_, workspace, params_, std::move(accumulator)));
+  } else {
+    enqueue_completion(std::move(accumulator));
+  }
+}
+
+template <typename DataT>
+void stage_host_completion<DataT>::accept(build_job_visitor& executor)
+{
+  dynamic_cast<build_executor<DataT>&>(executor).visit(*this);
+}
+
+template <typename DataT>
+void build_executor<DataT>::visit(stage_host_completion<DataT>& job)
+{
+  enqueue_completion(std::move(job.accumulator_));
+}
+
+template <typename DataT>
+void build_executor<DataT>::enqueue_completion(std::shared_ptr<host_ball_accumulator> accumulator)
+{
   auto& workspace = *build_workspace_;
   std::scoped_lock lock(workspace.dataset_mutex);
-  gpu_queue_.push_job(std::make_unique<pipnn_completion_job>(
-    job_synchronizer_,
-    std::move(job.output_acc_),
-    params_,
-    workspace.scoring_view(),
-    workspace.norms_view(),
-    workspace.graph,
-    workspace.build_start));
+  gpu_queue_.push_job(std::make_unique<pipnn_completion_job>(job_synchronizer_,
+                                                             std::move(accumulator),
+                                                             params_,
+                                                             workspace.scoring_view(),
+                                                             workspace.norms_view(),
+                                                             workspace.graph,
+                                                             workspace.build_start));
 }
 
 }  // namespace cuvs::neighbors::experimental::gpipnn::detail

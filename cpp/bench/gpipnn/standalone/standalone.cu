@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ struct matrix {
 
 struct options {
   std::string dataset;
+  std::string dataset_type          = "host";
   uint32_t degree                   = 64;
   uint32_t runs                     = 1;
   uint32_t k                        = 10;
@@ -55,6 +57,7 @@ auto usage(std::ostream& output, const char* program) -> void
 {
   output << "usage: " << program
          << " --dataset <dataset.fbin|dataset_dir> [--degree N] [--runs N]\n"
+            "       [--dataset_type host|dev]\n"
             "       [--k N] [--itopk N] [--min-recall R]\n"
             "       [--num-workers N] [--num-data-staging-threads N]\n"
             "       [--num-pinned-buffer-slots N] [--num-gpu-buffer-slots N] [--profile-builds]\n";
@@ -75,6 +78,8 @@ auto parse_options(int argc, char** argv) -> options
     };
     if (argument == "--dataset") {
       result.dataset = value();
+    } else if (argument == "--dataset_type") {
+      result.dataset_type = value();
     } else if (argument == "--degree") {
       result.degree = static_cast<uint32_t>(std::stoul(value()));
     } else if (argument == "--runs") {
@@ -100,6 +105,9 @@ auto parse_options(int argc, char** argv) -> options
     }
   }
   if (result.dataset.empty()) { throw std::runtime_error("--dataset is required"); }
+  if (result.dataset_type != "host" && result.dataset_type != "dev") {
+    throw std::runtime_error("--dataset_type must be host or dev");
+  }
   if (result.runs == 0) { throw std::runtime_error("--runs must be positive"); }
   if (result.k == 0) { throw std::runtime_error("--k must be positive"); }
   if (result.itopk < result.k) { throw std::runtime_error("--itopk must be at least --k"); }
@@ -243,6 +251,7 @@ auto main(int argc, char** argv) -> int
     if (!gpipnn::is_supported()) { throw std::runtime_error("GPiPNN is unsupported on this GPU"); }
 
     std::cout << "dataset: " << dataset_path << '\n'
+              << "dataset_type: " << cli.dataset_type << '\n'
               << "shape:   " << host.rows << " x " << host.cols << '\n'
               << "degree:  " << degree << '\n'
               << "runs:    " << cli.runs << '\n'
@@ -256,18 +265,25 @@ auto main(int argc, char** argv) -> int
     raft::resources resources;
     raft::resource::set_workspace_to_pool_resource(resources);
     const auto stream = raft::resource::get_cuda_stream(resources).get();
-    auto dataset      = raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols);
     auto graph        = raft::make_device_matrix<uint32_t, int64_t>(resources, host.rows, degree);
-
-    cuda_check(cudaMemcpyAsync(dataset.data_handle(),
-                               host.data.data(),
-                               host.data.size() * sizeof(float),
-                               cudaMemcpyHostToDevice,
-                               stream),
-               "upload dataset");
-    raft::resource::sync_stream(resources);
-    host.data.clear();
-    host.data.shrink_to_fit();
+    using device_matrix =
+      decltype(raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols));
+    std::optional<device_matrix> dataset;
+    auto upload_dataset = [&] {
+      dataset.emplace(raft::make_device_matrix<float, int64_t>(resources, host.rows, host.cols));
+      cuda_check(cudaMemcpyAsync(dataset->data_handle(),
+                                 host.data.data(),
+                                 host.data.size() * sizeof(float),
+                                 cudaMemcpyHostToDevice,
+                                 stream),
+                 "upload dataset");
+      raft::resource::sync_stream(resources);
+    };
+    if (cli.dataset_type == "dev") {
+      upload_dataset();
+      host.data.clear();
+      host.data.shrink_to_fit();
+    }
 
     gpipnn::index_params params;
     params.graph_degree             = degree;
@@ -286,7 +302,15 @@ auto main(int argc, char** argv) -> int
         // The host range covers the full elapsed time, including worker jobs and synchronization.
         nvtx3::scoped_range iteration_range{range_name};
         const auto start = std::chrono::steady_clock::now();
-        gpipnn::build_graph(resources, params, dataset.view(), graph.view());
+        if (dataset) {
+          gpipnn::build_graph(resources, params, dataset->view(), graph.view());
+        } else {
+          gpipnn::build_graph_host(resources,
+                                   params,
+                                   raft::make_host_matrix_view<const float, int64_t>(
+                                     host.data.data(), host.rows, host.cols),
+                                   graph.view());
+        }
         raft::resource::sync_stream(resources);
         seconds =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -299,8 +323,9 @@ auto main(int argc, char** argv) -> int
     double recall = 0.0;
     {
       nvtx3::scoped_range validation_range{"GPiPNN recall validation"};
+      if (!dataset) { upload_dataset(); }
       auto padded = cuvs::neighbors::make_device_padded_dataset_view(
-        resources, raft::make_const_mdspan(dataset.view()));
+        resources, raft::make_const_mdspan(dataset->view()));
       auto index = cuvs::neighbors::cagra::device_padded_index<float, uint32_t>(
         resources,
         cuvs::distance::DistanceType::L2Expanded,
